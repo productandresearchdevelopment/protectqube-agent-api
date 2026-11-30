@@ -9,6 +9,8 @@ class DeviceUpdate(BaseModel):
     lat: Optional[float] = None
     long: Optional[float] = None
     hardware_model: Optional[str] = Field(None, max_length=100)
+    vpn_ip: Optional[str] = Field(None, max_length=64, description="VPN / SSH host IP address for 2-layer reachability check")
+    ssh_port: Optional[int] = Field(None, ge=1, le=65535, description="SSH TCP port (default 22)")
     operational_start: Optional[str] = Field(None, description="HH:MM:SS format")
     operational_end: Optional[str] = Field(None, description="HH:MM:SS format")
     is_active: Optional[bool] = None
@@ -34,6 +36,10 @@ class DeviceResponse(BaseModel):
     lat: Optional[float] = None
     long: Optional[float] = None
     hardware_model: Optional[str] = None
+    vpn_ip: Optional[str] = None
+    ssh_port: int = 22
+    host_reachable: Optional[bool] = None
+    last_host_seen_at: Optional[datetime] = None
     operational_start: Optional[str] = None
     operational_end: Optional[str] = None
     is_active: bool = True

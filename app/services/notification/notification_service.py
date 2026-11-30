@@ -21,6 +21,7 @@ dispatch_pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="notif-disp
 
 RECOVERY_COUNTERPARTS = {
     "gateway_online": "gateway_offline",
+    "gateway_agent_recovered": "gateway_agent_down",
     "gateway_cellular_recovered": "gateway_cellular_down",
     "gateway_modem_reconnected": "gateway_modem_disconnected",
     "gateway_dvr_recovered": "gateway_dvr_offline",
@@ -734,6 +735,22 @@ class NotificationService:
                     title = f"SLA Below Target - {dev_id}"
                     rsn = reason or "SLA di bawah target 98.0%"
                     body = f"SLA gateway {dev_id} turun di bawah target 98.0% ({rsn})."
+                    severity = "WARNING"
+
+            elif metric == "agent_down":
+                if is_recovered:
+                    event_code = "gateway_agent_recovered"
+                    title = f"Agent Recovered - {dev_id}"
+                    body = f"Agent NMS pada gateway {dev_id} telah pulih dan kembali mengirim telemetri MQTT."
+                    severity = "INFO"
+                else:
+                    event_code = "gateway_agent_down"
+                    title = f"Agent Down (Host Alive) - {dev_id}"
+                    ssh_addr = reason or "VPN/SSH Host"
+                    body = (
+                        f"Gateway {dev_id} masih HIDUP & dapat dijangkau via TCP/SSH ({ssh_addr}), "
+                        "namun agent NMS tidak mengirim data MQTT (>15 menit). Silakan remote SSH untuk restart atau install ulang agent."
+                    )
                     severity = "WARNING"
 
             else:

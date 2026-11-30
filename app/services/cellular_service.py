@@ -2109,9 +2109,10 @@ class CellularService:
             ]
 
         detail["evidence_items"] = evidence_items
+        is_online_now = detail.get("status") == "Online"
         aiops = aiops_diagnostics_service.get_diagnostics(
             payload=raw_payload,
-            is_online=(detail.get("status") == "Online"),
+            is_online=is_online_now,
             box_type=detail.get("type", "SmartBox")
         )
         detail["reason"] = aiops["reason"]
@@ -2119,6 +2120,8 @@ class CellularService:
         detail["evidence"] = aiops["evidence"]
         detail["evidence_badge"] = evidence_badge
         detail["evidence_verdict"] = evidence_verdict
+        from app.services.host_probe_service import host_probe_service
+        host_probe_service.apply_agent_down_override(detail, dev_id, is_online=is_online_now)
 
         return detail
 

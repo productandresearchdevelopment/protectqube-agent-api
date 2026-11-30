@@ -47,6 +47,19 @@ def init_db():
                     conn.execute(text(f'ALTER TABLE "{tbl}" ADD COLUMN IF NOT EXISTS "deleted_at" TIMESTAMP;'))
                 except Exception:
                     pass
+            # Ensure 2-layer host reachability columns exist on devices
+            device_cols = [
+                'ALTER TABLE "devices" ADD COLUMN IF NOT EXISTS "vpn_ip" VARCHAR(64);',
+                'ALTER TABLE "devices" ADD COLUMN IF NOT EXISTS "ssh_port" INTEGER NOT NULL DEFAULT 22;',
+                'ALTER TABLE "devices" ADD COLUMN IF NOT EXISTS "host_reachable" BOOLEAN;',
+                'ALTER TABLE "devices" ADD COLUMN IF NOT EXISTS "last_host_seen_at" TIMESTAMP;',
+                'CREATE INDEX IF NOT EXISTS ix_devices_vpn_ip ON "devices" ("vpn_ip");',
+            ]
+            for ddl in device_cols:
+                try:
+                    conn.execute(text(ddl))
+                except Exception:
+                    pass
         logger.info("Audit columns (created_by, updated_by, deleted_by) verified on all tables.")
     except Exception as e:
         logger.warning(f"Could not verify audit columns on tables: {e}")
@@ -302,6 +315,18 @@ def init_db():
                 "name": "Gateway Online (Recovered)",
                 "category": "gateway",
                 "description": "Triggered when an offline gateway resumes sending MQTT telemetry",
+            },
+            {
+                "event_code": "gateway_agent_down",
+                "name": "Agent Down (Host Alive)",
+                "category": "gateway",
+                "description": "Triggered when MQTT telemetry stops (>15m) but gateway host is still reachable via TCP/SSH",
+            },
+            {
+                "event_code": "gateway_agent_recovered",
+                "name": "Agent Recovered",
+                "category": "gateway",
+                "description": "Triggered when a previously Agent Down gateway resumes sending MQTT telemetry",
             },
             {
                 "event_code": "gateway_camera_loss",

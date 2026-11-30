@@ -62,7 +62,17 @@ async def lifespan(app: FastAPI):
         backup_scheduler_task = asyncio.create_task(run_backup_scheduler())
     except Exception as e:
         logger.error(f"Backup scheduler start error: {e}")
+    try:
+        from app.services.host_probe_service import host_probe_service
+        host_probe_service.start_background_loop()
+    except Exception as e:
+        logger.error(f"Host lazy probe start error: {e}")
     yield
+    try:
+        from app.services.host_probe_service import host_probe_service
+        host_probe_service.stop_background_loop()
+    except Exception as e:
+        logger.error(f"Host lazy probe stop error: {e}")
     if backup_scheduler_task:
         backup_scheduler_task.cancel()
     try:

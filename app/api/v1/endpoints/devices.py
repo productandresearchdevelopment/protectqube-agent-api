@@ -111,6 +111,8 @@ def list_devices(
     search: Optional[str] = Query(None, description="Search by name, location, model"),
     client_id: Optional[str] = Query(None, description="Filter by client UUID ('unassigned' for null)"),
     is_active: Optional[str] = Query(None, description="Filter by active status ('true', 'false', 'all')"),
+    sort_by: Optional[str] = Query(None, description="Sort column: location, name, vpn_ip, client_name, status"),
+    sort_order: Optional[str] = Query(None, description="Sort direction: asc or desc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=2000),
     db: Session = Depends(get_db),
@@ -150,6 +152,7 @@ def list_devices(
             except ValueError:
                 pass
 
+    joined_client = False
     if search_str and search_str.strip():
         term = f"%{search_str.strip()}%"
         query = query.join(Client, Device.client_id == Client.id, isouter=True).filter(
@@ -157,15 +160,40 @@ def list_devices(
                 Device.name.ilike(term),
                 Device.location.ilike(term),
                 Device.hardware_model.ilike(term),
+                Device.vpn_ip.ilike(term),
                 Client.name.ilike(term),
             )
         )
+        joined_client = True
 
     total = query.count()
     offset = (page_num - 1) * page_size_num
+
+    # Server-side sorting matching DataTable header sorting
+    sort_col = (sort_by or "").strip().lower()
+    is_desc = (sort_order or "").strip().lower() == "desc"
+    if sort_col == "location":
+        order_expr = [Device.location.desc().nullslast() if is_desc else Device.location.asc().nullslast(), Device.name.asc()]
+    elif sort_col == "name":
+        order_expr = [Device.name.desc() if is_desc else Device.name.asc()]
+    elif sort_col == "vpn_ip":
+        # Group by reachability (false=unreachable first on asc, true=reachable first on desc), then IP
+        order_expr = [
+            Device.host_reachable.desc().nullslast() if is_desc else Device.host_reachable.asc().nullslast(),
+            Device.vpn_ip.desc().nullslast() if is_desc else Device.vpn_ip.asc().nullslast(),
+        ]
+    elif sort_col == "client_name":
+        if not joined_client:
+            query = query.join(Client, Device.client_id == Client.id, isouter=True)
+        order_expr = [Client.name.desc().nullslast() if is_desc else Client.name.asc().nullslast(), Device.name.asc()]
+    elif sort_col == "status":
+        order_expr = [Device.is_active.desc() if is_desc else Device.is_active.asc(), Device.name.asc()]
+    else:
+        order_expr = [Device.name.asc()]
+
     devices = (
         query.options(joinedload(Device.client))
-        .order_by(Device.name.asc())
+        .order_by(*order_expr)
         .offset(offset)
         .limit(page_size_num)
         .all()
@@ -184,6 +212,10 @@ def list_devices(
             "lat": d.lat,
             "long": d.long,
             "hardware_model": d.hardware_model,
+            "vpn_ip": d.vpn_ip,
+            "ssh_port": d.ssh_port if d.ssh_port is not None else 22,
+            "host_reachable": d.host_reachable,
+            "last_host_seen_at": d.last_host_seen_at,
             "operational_start": d.operational_start.strftime("%H:%M:%S") if d.operational_start else None,
             "operational_end": d.operational_end.strftime("%H:%M:%S") if d.operational_end else None,
             "is_active": d.is_active,
@@ -682,6 +714,10 @@ def get_device(
             "lat": dev.lat,
             "long": dev.long,
             "hardware_model": dev.hardware_model,
+            "vpn_ip": dev.vpn_ip,
+            "ssh_port": dev.ssh_port if dev.ssh_port is not None else 22,
+            "host_reachable": dev.host_reachable,
+            "last_host_seen_at": dev.last_host_seen_at,
             "operational_start": dev.operational_start.strftime("%H:%M:%S") if dev.operational_start else None,
             "operational_end": dev.operational_end.strftime("%H:%M:%S") if dev.operational_end else None,
             "is_active": dev.is_active,
@@ -741,6 +777,11 @@ def update_device(
         dev.long = payload.long
     if payload.hardware_model is not None:
         dev.hardware_model = payload.hardware_model.strip()
+    if payload.vpn_ip is not None:
+        cleaned_ip = payload.vpn_ip.strip()
+        dev.vpn_ip = cleaned_ip if cleaned_ip else None
+    if payload.ssh_port is not None:
+        dev.ssh_port = int(payload.ssh_port)
     if payload.is_active is not None:
         dev.is_active = payload.is_active
 
@@ -942,6 +983,10 @@ def update_device(
             "name": dev.name,
             "location": dev.location,
             "hardware_model": dev.hardware_model,
+            "vpn_ip": dev.vpn_ip,
+            "ssh_port": dev.ssh_port if dev.ssh_port is not None else 22,
+            "host_reachable": dev.host_reachable,
+            "last_host_seen_at": dev.last_host_seen_at,
             "client_id": str(dev.client_id) if dev.client_id else None,
             "client_name": dev.client.name if dev.client else None,
             "is_active": dev.is_active,
@@ -951,3 +996,44 @@ def update_device(
             "updated_at": dev.updated_at,
         }
     }
+
+
+@router.post("/probe-lazy-cycle")
+def trigger_lazy_probe_cycle(
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Manual trigger for 1 lazy TCP:22 probe cycle across all MQTT-silent devices with `vpn_ip` configured.
+    Hidden from UI for now; useful for testing via Swagger/Postman.
+    """
+    from app.services.host_probe_service import host_probe_service
+
+    summary = host_probe_service.run_lazy_probe_cycle()
+    return {"status": True, "data": summary}
+
+
+@router.post("/{device_id}/probe")
+def probe_single_device(
+    device_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Manual on-demand TCP:ssh_port + SSH banner check for a single device (no username/password needed).
+    Hidden from UI for now; returns reachability, latency_ms, ssh_banner, and 2-layer verdict (ONLINE / AGENT_DOWN / OFFLINE).
+    """
+    from app.services.host_probe_service import host_probe_service
+
+    dev = None
+    try:
+        d_uuid = uuid.UUID(device_id)
+        dev = db.query(Device).filter(Device.id == d_uuid, Device.deleted_at.is_(None)).first()
+    except ValueError:
+        pass
+    if not dev:
+        dev = db.query(Device).filter(Device.name == device_id, Device.deleted_at.is_(None)).first()
+    if not dev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+
+    result = host_probe_service.probe_device_now(db, dev)
+    return {"status": True, "data": result}

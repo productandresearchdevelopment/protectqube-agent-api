@@ -1686,14 +1686,17 @@ class DVRService:
             detail["service_status"] = "Running"
             detail["is_offline"] = False
 
+        is_online_now = detail.get("status") == "Online"
         aiops = aiops_diagnostics_service.get_diagnostics(
             payload=raw_payload,
-            is_online=(detail.get("status") == "Online"),
+            is_online=is_online_now,
             box_type=detail.get("type", "SmartBox")
         )
         detail["reason"] = aiops["reason"]
         detail["reason_desc"] = aiops["reason_desc"]
         detail["evidence"] = aiops["evidence"]
+        from app.services.host_probe_service import host_probe_service
+        host_probe_service.apply_agent_down_override(detail, dev_id, is_online=is_online_now)
 
         return detail
 

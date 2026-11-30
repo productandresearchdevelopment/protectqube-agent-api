@@ -839,6 +839,97 @@ def get_incident_analytics(
     return data
 
 
+# ==============================================================================
+# FLEET INSIGHTS & SLA RELIABILITY ANALYTICS ENDPOINTS
+# ==============================================================================
+
+from app.services.fleet_analytics_service import fleet_analytics_service
+
+
+@router.get("/analytics/overview")
+def get_analytics_overview(
+    client: str = Query("all"),
+    current_user: User = Depends(get_current_user),
+):
+    return {"status": True, "data": fleet_analytics_service.get_overview(client=client)}
+
+
+@router.get("/analytics/trend")
+def get_analytics_trend(
+    granularity: str = Query("hour", pattern="^(hour|day)$"),
+    days: int = Query(7, ge=1, le=30),
+    client: str = Query("all"),
+    current_user: User = Depends(get_current_user),
+):
+    return {"status": True, "data": fleet_analytics_service.get_trend(granularity=granularity, days=days, client=client)}
+
+
+@router.get("/analytics/incident-trend")
+def get_analytics_incident_trend(
+    granularity: str = Query("hour", pattern="^(hour|day)$"),
+    days: int = Query(7, ge=1, le=30),
+    client: str = Query("all"),
+    current_user: User = Depends(get_current_user),
+):
+    return {
+        "status": True,
+        "data": fleet_analytics_service.get_incident_trend(granularity=granularity, days=days, client=client),
+    }
+
+
+@router.get("/analytics/point-detail")
+def get_analytics_point_detail(
+    bucket_utc: str = Query(...),
+    granularity: str = Query("hour", pattern="^(hour|day)$"),
+    client: str = Query("all"),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        data = fleet_analytics_service.get_point_detail(bucket_utc=bucket_utc, granularity=granularity, client=client)
+        return {"status": True, "data": data}
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Format bucket_utc harus YYYY-MM-DD HH:MM:SS")
+
+
+@router.get("/analytics/device-incidents")
+def get_analytics_device_incidents(
+    device_id: str = Query(...),
+    current_user: User = Depends(get_current_user),
+):
+    return {"status": True, "data": fleet_analytics_service.get_device_all_incidents(device_id=device_id)}
+
+
+@router.get("/analytics/device-logs")
+def get_analytics_device_logs(
+    device_id: str = Query(...),
+    bucket_utc: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user),
+):
+    return {"status": True, "data": fleet_analytics_service.get_device_logs_detail(device_id=device_id, bucket_utc=bucket_utc)}
+
+
+@router.get("/analytics/sla")
+def get_analytics_sla(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    client: str = Query("all"),
+    current_user: User = Depends(get_current_user),
+):
+    return {
+        "status": True,
+        "data": fleet_analytics_service.get_sla_analytics(start_date=start_date, end_date=end_date, client=client),
+    }
+
+
+@router.post("/analytics/sync")
+def sync_analytics_cache(
+    current_user: User = Depends(get_current_user),
+):
+    fleet_analytics_service.invalidate_cache()
+    return {"status": True, "data": fleet_analytics_service.get_overview()}
+
+
+
 
 
 
