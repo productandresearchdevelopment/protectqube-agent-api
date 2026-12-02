@@ -1364,7 +1364,7 @@ class FleetAnalyticsService:
                 mtbf_hrs = round(uptime_hrs / eff_failures, 1) if eff_failures > 0 else round(period_hours, 1)
                 mttr_hrs = round(downtime_hrs / eff_failures, 2) if eff_failures > 0 else 0.0
 
-                is_online = bool(last_seen and (now_utc - last_seen).total_seconds() <= 3600)
+                is_online = bool(last_seen and (now_utc - last_seen).total_seconds() <= 900)
                 prov = self._device_operators.get(did, "Telkomsel")
                 cause_cat = self._device_reasons.get(did, "silent_cut") if (downtime_hrs > 0.5 or not is_online) else "online"
                 cause_label = REASON_LABELS.get(cause_cat, "Normal / Stabil") if cause_cat != "online" else "Normal / Stabil"

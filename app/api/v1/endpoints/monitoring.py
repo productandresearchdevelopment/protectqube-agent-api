@@ -734,6 +734,23 @@ def get_overview_summary(db: Session = Depends(get_db)):
     }
 
 
+@router.get("/overview/offline-diagnostics")
+def get_overview_offline_diagnostics(
+    category: str = Query("offline", description="offline | system_warning | system_critical | cellular_issue | dvr_not_recording | dvr_disconnected"),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Returns unified root-cause diagnostics & last telemetry evidence for the selected
+    Overview category (reusing live monitoring services and aiops_diagnostics_service).
+    """
+    from app.services.overview_service import overview_service
+    data = overview_service.get_offline_diagnostics(category=category)
+    return {
+        "status": True,
+        "data": data,
+    }
+
+
 @router.get("/incident-alerts")
 def get_incident_alerts(
     device_id: Optional[str] = Query(None, description="Filter spesifik ID Gateway (e.g. gw-590c9399)"),
@@ -927,6 +944,73 @@ def sync_analytics_cache(
 ):
     fleet_analytics_service.invalidate_cache()
     return {"status": True, "data": fleet_analytics_service.get_overview()}
+
+
+# =========================================================================
+# PREDICTIVE MAINTENANCE (CATBOOST ML INTEGRATION)
+# =========================================================================
+
+@router.get("/predictive/dashboard")
+def get_predictive_dashboard(
+    module: str = Query("system_health", description="system_health | cellular | dvr"),
+    search: Optional[str] = Query(None),
+    client: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    variant: Optional[str] = Query(None),
+    sort_by: str = Query("prob_pct"),
+    sort_order: str = Query("desc"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(15, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+):
+    """Returns CatBoost predictive risk watchlist & KPI summary for a specific module."""
+    from app.services.predictive_service import predictive_service
+
+    allowed_client = None
+    if getattr(current_user, "client", None) and getattr(current_user.client, "name", None):
+        role_name = (getattr(current_user.role, "name", "") or "").lower()
+        if "super" not in role_name and "developer" not in role_name and "admin" not in role_name:
+            allowed_client = current_user.client.name
+
+    data = predictive_service.get_module_dashboard(
+        module=module,
+        search=search,
+        client=client,
+        severity=severity,
+        variant=variant,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        page=page,
+        page_size=page_size,
+        allowed_client=allowed_client,
+    )
+    return {"status": True, "data": data}
+
+
+@router.get("/predictive/device/{gateway_id}")
+def get_predictive_device_detail(
+    gateway_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    """Returns 3-module CatBoost predictions, 48h telemetry trend, and technician SOP for one gateway."""
+    from app.services.predictive_service import predictive_service
+
+    detail = predictive_service.get_device_detail(gateway_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail=f"Predictive data for gateway '{gateway_id}' not found")
+    return {"status": True, "data": detail}
+
+
+@router.post("/predictive/refresh")
+def refresh_predictive_inference(
+    current_user: User = Depends(get_current_user),
+):
+    """Manually triggers fresh 72h PostgreSQL -> CatBoost ML batch inference."""
+    from app.services.predictive_service import predictive_service
+
+    res = predictive_service.sync_from_database()
+    return {"status": True, "data": res}
+
 
 
 

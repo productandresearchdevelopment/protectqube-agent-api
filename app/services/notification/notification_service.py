@@ -501,11 +501,12 @@ class NotificationService:
                 old_last_seen = old_gw.get("last_seen_epoch") if old_gw else None
                 rec_ts = rec_dt.timestamp()
 
+                timeout_sec = getattr(system_health_service, "ONLINE_TIMEOUT_SECONDS", 900)
                 is_previously_down = False
                 diff_sec = 0.0
-                if old_gw and (old_gw.get("status") == "Offline" or (old_last_seen and (rec_ts - old_last_seen) >= 3600)):
+                if old_gw and (old_gw.get("status") == "Offline" or (old_last_seen and (rec_ts - old_last_seen) >= timeout_sec)):
                     is_previously_down = True
-                    diff_sec = max(60.0, rec_ts - old_last_seen) if old_last_seen else 3600.0
+                    diff_sec = max(60.0, rec_ts - old_last_seen) if old_last_seen else float(timeout_sec)
                 else:
                     from app.models.gateway_models import Device, GatewayTelemetryHistory
                     dev_filter = (Device.id == dev_id) if _is_uuid(dev_id) else (Device.name == dev_id)
@@ -524,7 +525,7 @@ class NotificationService:
                         if prev_hist and prev_hist[0]:
                             prev_dt = _to_utc_naive(prev_hist[0])
                             gap = (rec_dt - prev_dt).total_seconds()
-                            if gap >= 3600:
+                            if gap >= timeout_sec:
                                 is_previously_down = True
                                 diff_sec = max(60.0, gap)
 
@@ -854,7 +855,7 @@ class NotificationService:
     def check_periodic_health_notifications(self, db: Session):
         """
         Periodic sweep (e.g. every 60s) to detect:
-        1. Gateway Offline (> ONLINE_TIMEOUT_SECONDS / 3600s without MQTT telemetry)
+        1. Gateway Offline (> ONLINE_TIMEOUT_SECONDS / 900s without MQTT telemetry)
         2. Gateway SLA below target (< 98.0%)
         """
         import time
@@ -862,7 +863,7 @@ class NotificationService:
             from app.services.system_health_service import system_health_service
             now_epoch = time.time()
             now_dt = _to_utc_naive(datetime.utcnow())
-            timeout_sec = getattr(system_health_service, "ONLINE_TIMEOUT_SECONDS", 3600)
+            timeout_sec = getattr(system_health_service, "ONLINE_TIMEOUT_SECONDS", 900)
 
             for dev_id, entry in list(system_health_service._live_gateways.items()):
                 last_epoch = entry.get("last_seen_epoch")

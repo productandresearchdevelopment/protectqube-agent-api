@@ -9,7 +9,7 @@ from app.models.base_models import GatewayTelemetryHistory, GatewayIncidentAlert
 
 logger = logging.getLogger("sla-calculator-service")
 
-GAP_THRESHOLD_SECONDS = 3600  # 1 Jam (3600 detik): ambang batas offline valid
+GAP_THRESHOLD_SECONDS = 900  # 15 Menit (900 detik): ambang batas offline valid, sinkron dengan Layer-2 HostProbe
 WIB = timezone(timedelta(hours=7))
 
 

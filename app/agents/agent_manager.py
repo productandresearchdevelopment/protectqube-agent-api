@@ -455,6 +455,8 @@ class GatewayAgentManager:
 
             self._mqtt_client.connect_async(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, keepalive=60)
             self._mqtt_client.loop_start()
+            if getattr(self._mqtt_client, "_thread", None) is not None:
+                self._mqtt_client._thread.daemon = True
             logger.info(f"MQTT Client initialized to {settings.MQTT_BROKER_HOST}:{settings.MQTT_BROKER_PORT}")
         except Exception as e:
             logger.warning(f"Could not connect to MQTT broker: {e}")
@@ -526,12 +528,22 @@ class GatewayAgentManager:
 
     def stop(self):
         self._running = False
-        if self._mqtt_client:
-            try:
-                self._mqtt_client.loop_stop()
-                self._mqtt_client.disconnect()
-            except Exception:
-                pass
+        client = self._mqtt_client
+        self._mqtt_client = None
+        if client:
+            def _disconnect_mqtt():
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+                try:
+                    client.loop_stop()
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_disconnect_mqtt, daemon=True, name="MqttStopThread")
+            t.start()
+            t.join(timeout=1.5)
 
     def get_latest(self) -> Dict[str, Any]:
         if not self._latest_snapshot:

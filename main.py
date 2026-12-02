@@ -48,11 +48,13 @@ async def lifespan(app: FastAPI):
         start_worker()
     except Exception as e:
         logger.error(f"Worker start error: {e}")
+    whatsapp_started = False
     try:
         import os
         from app.services.notification.whatsapp_session import whatsapp_session_manager
         if os.path.exists(whatsapp_session_manager.db_path):
             whatsapp_session_manager.start_session()
+            whatsapp_started = True
     except Exception as e:
         logger.error(f"WhatsApp background start error: {e}")
     backup_scheduler_task = None
@@ -67,7 +69,24 @@ async def lifespan(app: FastAPI):
         host_probe_service.start_background_loop()
     except Exception as e:
         logger.error(f"Host lazy probe start error: {e}")
+    predictive_enabled = False
+    try:
+        import os
+        if os.getenv("ENABLE_PREDICTIVE_ML", "false").lower() in ("1", "true", "yes"):
+            from app.services.predictive_service import predictive_service
+            predictive_service.start_background_loop()
+            predictive_enabled = True
+        else:
+            logger.info("Predictive ML background sync is paused (ENABLE_PREDICTIVE_ML=false).")
+    except Exception as e:
+        logger.error(f"Predictive ML sync start error: {e}")
     yield
+    if predictive_enabled:
+        try:
+            from app.services.predictive_service import predictive_service
+            predictive_service.stop_background_loop()
+        except Exception as e:
+            logger.error(f"Predictive ML sync stop error: {e}")
     try:
         from app.services.host_probe_service import host_probe_service
         host_probe_service.stop_background_loop()
@@ -79,11 +98,25 @@ async def lifespan(app: FastAPI):
         stop_worker()
     except Exception as e:
         logger.error(f"Worker stop error: {e}")
-    try:
-        from app.services.notification.whatsapp_session import whatsapp_session_manager
-        whatsapp_session_manager.stop_session()
-    except Exception as e:
-        logger.error(f"WhatsApp shutdown error: {e}")
+    if whatsapp_started:
+        try:
+            import threading
+            from app.services.notification.whatsapp_session import whatsapp_session_manager
+            t = threading.Thread(target=whatsapp_session_manager.stop_session, daemon=True)
+            t.start()
+            t.join(timeout=1.5)
+        except Exception as e:
+            logger.error(f"WhatsApp shutdown error: {e}")
+
+    # Safety watchdog for Windows uvicorn --reload / Ctrl+C:
+    # Native CGO threads (e.g. neonize WhatsApp Go runtime) can hang Python's Py_FinalizeEx()
+    # after lifespan exits, causing uvicorn reloader to freeze indefinitely.
+    # Force-exit the worker cleanly if it hasn't terminated within 2s after lifespan completes.
+    import os
+    import threading
+    _force_exit_timer = threading.Timer(2.0, lambda: os._exit(0))
+    _force_exit_timer.daemon = True
+    _force_exit_timer.start()
 
 
 app = FastAPI(
@@ -134,5 +167,6 @@ if __name__ == "__main__":
         reload=settings.DEBUG,
         reload_dirs=[str(BASE_DIR / "app")],
         reload_excludes=["*.json", "*.db", "*.db-journal", "*.tmp", "*.log", "telemetry_cache.json", "whatsapp_session.db*"],
+        timeout_graceful_shutdown=3,
         app_dir=str(BASE_DIR),
     )

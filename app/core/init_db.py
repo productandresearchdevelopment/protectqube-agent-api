@@ -164,6 +164,13 @@ def init_db():
             {"name": "Monthly Incident Trend", "route": "/analytics/monthly-trend", "type_id": route_hidden_id, "parent_name": "Analytics", "description": "Monthly incident trend comparison, daily occurrences, and uptime metrics"},
             {"name": "Root Cause & Offline Analysis", "route": "/analytics/root-causes", "type_id": route_hidden_id, "parent_name": "Analytics", "description": "Top incident categories, affected components, and offline device analysis"},
             {"name": "Get Analytics Incidents API", "route": "/api/v1/monitoring/analytics/incidents", "type_id": service_api_id, "parent_name": "Analytics", "description": "API service endpoint for querying incident metrics and trends"},
+
+            # Predictive Maintenance Group (CatBoost ML)
+            {"name": "Predictive", "route": "/predictive", "icon": "Sparkles", "type_id": route_menu_id, "description": "AI Predictive Maintenance forecasts (24-96h) powered by CatBoost ML"},
+            {"name": "Predictive System Health", "route": "/predictive/system-health", "icon": "Cpu", "type_id": route_menu_id, "parent_name": "Predictive", "description": "72-96h System Health & Power failure risk prediction"},
+            {"name": "Predictive Cellular", "route": "/predictive/cellular", "icon": "Radio", "type_id": route_menu_id, "parent_name": "Predictive", "description": "24-48h Cellular & Modem failure risk prediction"},
+            {"name": "Predictive DVR", "route": "/predictive/dvr-recording", "icon": "Video", "type_id": route_menu_id, "parent_name": "Predictive", "description": "72-96h DVR, NVR & HDD SMART failure risk prediction"},
+            {"name": "Get Predictive Data API", "route": "/api/v1/monitoring/predictive", "type_id": service_api_id, "parent_name": "Predictive", "description": "API service endpoint for Predictive Maintenance ML inference and watchlist"},
             
             # Reports Group
             {"name": "Reports", "route": "/reports", "icon": "FileText", "type_id": route_menu_id, "description": "System historical data and export reports"},
@@ -258,12 +265,19 @@ def init_db():
                     existing_m.description = m_data["description"]
                 db.commit()
 
-                # Ensure admin role has permission
+                # Ensure admin role has permission (respect Predictive hold flag)
                 rm = db.query(RoleModule).filter(
                     RoleModule.role_id == admin_role.id, RoleModule.module_id == existing_m.id
                 ).first()
                 if not rm:
-                    rm = RoleModule(role_id=admin_role.id, module_id=existing_m.id, checked=True)
+                    import os
+                    is_pred_mod = "predictive" in (m_data.get("route") or "").lower()
+                    pred_enabled = os.getenv("ENABLE_PREDICTIVE_ML", "false").lower() in ("1", "true", "yes")
+                    rm = RoleModule(
+                        role_id=admin_role.id,
+                        module_id=existing_m.id,
+                        checked=(pred_enabled if is_pred_mod else True),
+                    )
                     db.add(rm)
         db.commit()
 

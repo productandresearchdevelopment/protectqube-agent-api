@@ -32,7 +32,7 @@ class OverviewService:
     """
 
     def get_overview(self, db=None) -> Dict[str, Any]:
-        from app.services.system_health_service import system_health_service
+        from app.services.system_health_service import system_health_service, evaluate_hardware_health
         from app.services.cellular_service import cellular_service
         from app.services.dvr_service import dvr_service
         from app.services.sla_report_service import sla_report_service
@@ -86,6 +86,16 @@ class OverviewService:
         sh_normal = 0
         sh_warning = 0
         sh_critical = 0
+
+        def _bw():
+            return {"black": 0, "white": 0}
+
+        sh_bw = {"healthy": _bw(), "issue": _bw(), "offline": _bw()}
+        cel_bw = {"connected": _bw(), "sim_issue": _bw(), "modem_disconnected": _bw(), "offline": _bw()}
+        dvr_bw = {"recording": _bw(), "not_recording": _bw(), "disconnected": _bw(), "offline": _bw()}
+        cel_conn_ok = 0
+        cel_sim_issue_cnt = 0
+        cel_modem_disc_cnt = 0
 
         # Location & Client accumulators
         unique_locations = set()
@@ -141,6 +151,7 @@ class OverviewService:
                 or "SmartBox Putih"
             )
             is_black = "hitam" in gw_type.lower() or "black" in gw_type.lower()
+            vk = "black" if is_black else "white"
             model_label = "SmartBox Black" if is_black else "SmartBox White"
 
             # Determine unified device online/offline status
@@ -173,12 +184,21 @@ class OverviewService:
                     "total": 0,
                     "online": 0,
                     "offline": 0,
+                    "health_normal": 0,
+                    "health_issue": 0,
                     "sim_ready": 0,
+                    "sim_issue": 0,
                     "recording_active": 0,
+                    "dvr_not_recording": 0,
+                    "dvr_disconnected": 0,
+                    "dvr_issue": 0,
                 }
             client_stats[c_key]["total"] += 1
             if is_offline:
                 client_stats[c_key]["offline"] += 1
+                sh_bw["offline"][vk] += 1
+                cel_bw["offline"][vk] += 1
+                dvr_bw["offline"][vk] += 1
             else:
                 client_stats[c_key]["online"] += 1
 
@@ -236,11 +256,21 @@ class OverviewService:
 
             sim_st = str(cel_item.get("sim_status", "")).lower()
             is_sim_ok = (not is_offline) and any(k in sim_st for k in ["ready", "aktif", "active"])
-            if is_sim_ok:
+            if is_sim_ok and cpu_modem_ok:
                 sim_ready += 1
+                cel_conn_ok += 1
                 client_stats[c_key]["sim_ready"] += 1
+                cel_bw["connected"][vk] += 1
             else:
                 sim_not_detected += 1
+                if not is_offline:
+                    client_stats[c_key]["sim_issue"] += 1
+                    if not cpu_modem_ok:
+                        cel_modem_disc_cnt += 1
+                        cel_bw["modem_disconnected"][vk] += 1
+                    else:
+                        cel_sim_issue_cnt += 1
+                        cel_bw["sim_issue"][vk] += 1
 
             prov = cel_item.get("provider") or "-"
             if prov and prov not in ["No SIM", "N/A", "-"]:
@@ -294,10 +324,18 @@ class OverviewService:
             if dvr_ok and "0/" not in rec_str and "Recording" in rec_str:
                 rec_active += 1
                 client_stats[c_key]["recording_active"] += 1
+                dvr_bw["recording"][vk] += 1
             else:
                 rec_issue += 1
                 if dvr_ok:
                     rec_not_recording += 1
+                    client_stats[c_key]["dvr_not_recording"] += 1
+                    dvr_bw["not_recording"][vk] += 1
+                elif not is_offline:
+                    client_stats[c_key]["dvr_disconnected"] += 1
+                    dvr_bw["disconnected"][vk] += 1
+                if not is_offline:
+                    client_stats[c_key]["dvr_issue"] += 1
 
             cap_gb = float(dvr_entry.get("cap_gb") or 0.0)
             used_gb = float(dvr_entry.get("used_gb") or 0.0)
@@ -424,7 +462,16 @@ class OverviewService:
                     "detail_href": "/system-health",
                 })
 
-            sh_normal += 1
+            # Single Source of Truth: evaluate hardware/OS health using system_health_service.evaluate_hardware_health
+            hw_eval = evaluate_hardware_health(sh_item, sh_entry.get("raw_payload") or sh_entry.get("raw"))
+            if hw_eval["is_issue"]:
+                sh_warning += 1
+                client_stats[c_key]["health_issue"] += 1
+                sh_bw["issue"][vk] += 1
+            else:
+                sh_normal += 1
+                client_stats[c_key]["health_normal"] += 1
+                sh_bw["healthy"][vk] += 1
             online_count += 1
 
         # Sort incidents: gateway offline -> cellular -> dvr -> power/system
@@ -522,9 +569,14 @@ class OverviewService:
                 "total": c_val["total"],
                 "online": c_val["online"],
                 "offline": c_val["offline"],
+                "health_normal": c_val["health_normal"],
+                "health_issue": c_val["health_issue"],
                 "sim_ready": c_val["sim_ready"],
+                "sim_issue": c_val["sim_issue"],
                 "recording_active": c_val["recording_active"],
-                "uptime_pct": round((c_val["online"] / c_val["total"]) * 100.0, 1) if c_val["total"] else 0.0,
+                "dvr_not_recording": c_val["dvr_not_recording"],
+                "dvr_disconnected": c_val["dvr_disconnected"],
+                "dvr_issue": c_val["dvr_issue"],
             }
             for c_name, c_val in sorted(client_stats.items(), key=lambda x: -x[1]["total"])
         ]
@@ -611,6 +663,7 @@ class OverviewService:
                     "critical": sh_critical,
                     "offline": offline_count,
                 },
+                "variant_breakdown": sh_bw,
             },
             "cellular": {
                 "avg_rsrp": avg_rsrp,
@@ -624,7 +677,14 @@ class OverviewService:
                 "top_provider_pct": top_prov_pct,
                 "providers": providers_list,
                 "signal_distribution": sig_dist,
-                "sla_pct": round((sim_ready / total) * 100.0, 1) if total else 0.0,
+                "sla_pct": round((cel_conn_ok / total) * 100.0, 1) if total else 0.0,
+                "connection_distribution": {
+                    "connected": cel_conn_ok,
+                    "sim_issue": cel_sim_issue_cnt,
+                    "modem_disconnected": cel_modem_disc_cnt,
+                    "offline": offline_count,
+                },
+                "variant_breakdown": cel_bw,
             },
             "dvr": {
                 "total_cameras": total_cams,
@@ -645,6 +705,7 @@ class OverviewService:
                     "disconnected": max(0, dvr_disconnected - offline_count),
                     "offline": offline_count,
                 },
+                "variant_breakdown": dvr_bw,
                 "total_storage_tb": total_storage_tb,
                 "used_storage_tb": used_storage_tb,
                 "storage_used_pct": storage_used_pct,
@@ -671,6 +732,441 @@ class OverviewService:
                 "dvr": dvr_charts,
             },
             "updated_at": datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB"),
+        }
+
+    def get_offline_diagnostics(self, category: str = "offline") -> Dict[str, Any]:
+        """
+        Reuses the EXACT same live gateway state (system_health_service, cellular_service,
+        dvr_service) and aiops_diagnostics_service as Overview & System Health — so device
+        counts, offline definitions (ONLINE_TIMEOUT_SECONDS = 3600s), and root-cause labels
+        are 100% identical across the entire application.
+        Supports category: offline | system_warning | system_critical | cellular_issue |
+        dvr_not_recording | dvr_disconnected
+        """
+        from sqlalchemy import text
+        from app.core.database import engine
+        from app.services.system_health_service import system_health_service, evaluate_hardware_health
+        from app.services.cellular_service import cellular_service
+        from app.services.dvr_service import dvr_service
+        from app.services.sla_report_service import sla_report_service
+        from app.services.aiops_diagnostics_service import aiops_diagnostics_service
+        from app.services.host_probe_service import host_probe_service
+
+        cat = (category or "offline").strip().lower()
+        system_health_service._sync_freshness()
+        cellular_service._sync_freshness()
+        dvr_service._sync_freshness()
+
+        sh_map = system_health_service._live_gateways
+        cel_map = cellular_service._live_gateways
+        dvr_map = dvr_service._live_gateways
+        sla_map = sla_report_service._live_gateways
+
+        all_ids = list(dict.fromkeys(list(sh_map.keys()) + list(cel_map.keys()) + list(dvr_map.keys())))
+        now_ts = time.time()
+
+        offline_entries: List[Dict[str, Any]] = []
+        dev_uuids: List[str] = []
+
+        for dev_id in all_ids:
+            sh_entry = sh_map.get(dev_id, {})
+            sh_item = sh_entry.get("table_item", {})
+            cel_entry = cel_map.get(dev_id, {})
+            cel_item = cel_entry.get("item", {})
+            cel_detail = cel_entry.get("detail", {})
+            dvr_entry = dvr_map.get(dev_id, {})
+            dvr_item = dvr_entry.get("table_item", {})
+            sla_entry = sla_map.get(dev_id, {})
+
+            raw_status = (
+                sh_item.get("status")
+                or cel_item.get("status")
+                or dvr_item.get("status")
+                or "Offline"
+            )
+            is_offline = str(raw_status).lower() == "offline"
+
+            # Filter strictly matching Overview's exact category counts
+            if cat == "offline":
+                if not is_offline:
+                    continue
+            else:
+                if is_offline:
+                    continue
+                if cat in ("hardware_issue", "system_warning", "system_critical"):
+                    hw_eval = evaluate_hardware_health(sh_item, sh_entry.get("raw_payload") or sh_entry.get("raw"))
+                    if not hw_eval["is_issue"]:
+                        continue
+                    if cat == "system_critical" and hw_eval["severity"] != "critical":
+                        continue
+                    if cat == "system_warning" and hw_eval["severity"] == "critical":
+                        continue
+                elif cat == "cellular_issue":
+                    cpu_modem_ok = cel_item.get("cpu_modem") == "Connected"
+                    sim_st = str(cel_item.get("sim_status", "")).lower()
+                    is_sim_ok = any(k in sim_st for k in ["ready", "aktif", "active"])
+                    if cpu_modem_ok and is_sim_ok:
+                        continue
+                elif cat == "cellular_sim_issue":
+                    cpu_modem_ok = cel_item.get("cpu_modem") == "Connected"
+                    sim_st = str(cel_item.get("sim_status", "")).lower()
+                    is_sim_ok = any(k in sim_st for k in ["ready", "aktif", "active"])
+                    if not cpu_modem_ok or is_sim_ok:
+                        continue
+                elif cat == "modem_disconnected":
+                    cpu_modem_ok = cel_item.get("cpu_modem") == "Connected"
+                    if cpu_modem_ok:
+                        continue
+                elif cat == "dvr_not_recording":
+                    dvr_conn = dvr_item.get("cpu_dvr") == "Connected"
+                    rec_st = str(dvr_item.get("recording_status", ""))
+                    is_rec = dvr_conn and ("0/" not in rec_st) and ("Recording" in rec_st)
+                    if not dvr_conn or is_rec:
+                        continue
+                elif cat == "dvr_disconnected":
+                    dvr_conn = dvr_item.get("cpu_dvr") == "Connected"
+                    if dvr_conn:
+                        continue
+                elif cat == "dvr_issue":
+                    dvr_conn = dvr_item.get("cpu_dvr") == "Connected"
+                    rec_st = str(dvr_item.get("recording_status", ""))
+                    is_rec = dvr_conn and ("0/" not in rec_st) and ("Recording" in rec_st)
+                    if is_rec:
+                        continue
+
+            raw_obj = sh_entry.get("raw") or cel_entry.get("raw") or dvr_entry.get("raw") or {}
+            dev_uuid = str(
+                sh_item.get("device_uuid")
+                or cel_item.get("device_uuid")
+                or dvr_item.get("device_uuid")
+                or raw_obj.get("device_uuid")
+                or dev_id
+            )
+            dev_uuids.append(dev_uuid)
+
+            location = (
+                sh_item.get("location")
+                or cel_item.get("location")
+                or dvr_item.get("location")
+                or dev_id
+            )
+            client_name = (
+                sla_entry.get("customer")
+                or sh_item.get("customer")
+                or cel_item.get("customer")
+                or dvr_item.get("customer")
+                or "-"
+            )
+            if not client_name:
+                client_name = "-"
+
+            gw_type = (
+                sh_item.get("type")
+                or cel_item.get("type")
+                or dvr_item.get("type")
+                or "SmartBox Putih"
+            )
+            is_black = "hitam" in gw_type.lower() or "black" in gw_type.lower()
+            variant = "SmartBox Black" if is_black else "SmartBox White"
+
+            last_seen = (
+                sh_entry.get("last_seen_epoch")
+                or cel_entry.get("last_seen_epoch")
+                or dvr_entry.get("last_seen_epoch")
+            )
+            offline_sec = max(0.0, now_ts - float(last_seen)) if last_seen else None
+            last_seen_wib = (
+                datetime.fromtimestamp(float(last_seen), tz=WIB).strftime("%d %b %Y, %H:%M WIB")
+                if last_seen
+                else "Never received"
+            )
+            dur_str = _format_duration_short(offline_sec) if offline_sec is not None else "Never"
+
+            # Reuse the EXACT same AIOps diagnostics + Layer-2 Agent Down override,
+            # then map to factual, non-speculative plain-English Last Condition labels
+            diag = aiops_diagnostics_service.get_diagnostics(
+                payload=raw_obj,
+                is_online=(not is_offline),
+                box_type=variant,
+            )
+            if is_offline:
+                host_probe_service.apply_agent_down_override(diag, dev_id, is_online=False)
+                raw_reason = str(diag.get("reason") or "")
+                raw_cat = str(diag.get("category") or "").lower()
+                layer_st = str(diag.get("layer_status") or "")
+                if not last_seen:
+                    reason = "No Data Received"
+                    reason_desc = "No telemetry payload has been received yet"
+                    cause_severity = "neutral"
+                elif layer_st == "AGENT_DOWN":
+                    reason = "Agent Down (Host Alive)"
+                    reason_desc = "Host responds to SSH probe, but MQTT telemetry stopped"
+                    cause_severity = "warning"
+                elif raw_cat == "power_battery" or "lampu" in raw_reason.lower() or "undervoltage" in raw_reason.lower():
+                    reason = "Power / Voltage Drop"
+                    reason_desc = "Last payload reported power loss, battery discharge, or low voltage"
+                    cause_severity = "critical"
+                elif raw_cat == "thermal" or "overheat" in raw_reason.lower() or "suhu" in raw_reason.lower():
+                    t_lbl = (raw_obj.get("gateway_system") or {}).get("cpu", {}).get("temperature_c")
+                    reason = "High Temperature"
+                    reason_desc = (
+                        f"Last recorded CPU temperature reached {round(float(t_lbl), 1)}°C"
+                        if t_lbl is not None
+                        else "Last recorded CPU temperature exceeded safe threshold"
+                    )
+                    cause_severity = "critical"
+                elif raw_cat == "sim_error" or "sim" in raw_reason.lower():
+                    reason = "SIM Not Detected"
+                    reason_desc = "Last payload reported SIM missing or unreadable"
+                    cause_severity = "warning"
+                elif raw_cat == "modem_usb" or "modem usb" in raw_reason.lower():
+                    reason = "Modem USB Disconnected"
+                    reason_desc = "Last payload reported USB modem communication lost"
+                    cause_severity = "critical"
+                elif "paket data" in raw_reason.lower() or "internet" in raw_reason.lower():
+                    reason = "Cellular Data / Internet Lost"
+                    reason_desc = "Signal & SIM active, but cellular internet data flow failed"
+                    cause_severity = "warning"
+                elif raw_cat == "signal_loss" or "sinyal" in raw_reason.lower():
+                    reason = "Weak / Lost Signal"
+                    reason_desc = "Last payload reported weak or lost cellular RF signal"
+                    cause_severity = "warning"
+                elif raw_cat == "watchdog_relay" or "watchdog" in raw_reason.lower() or "surge" in raw_reason.lower():
+                    reason = "Watchdog / NVR Alert"
+                    reason_desc = "Last payload recorded a watchdog or NVR disconnect event"
+                    cause_severity = "warning"
+                else:
+                    reason = "Last Telemetry Normal"
+                    reason_desc = f"All sensors were normal in the last payload; no MQTT for {dur_str}"
+                    cause_severity = "neutral"
+            else:
+                reason = diag.get("reason") or "Normal"
+                reason_desc = diag.get("reason_desc") or ""
+                cause_severity = "warning"
+
+            # Build color-coded badges directly from the last telemetry payload
+            gw_sys = raw_obj.get("gateway_system") or {}
+            cpu_obj = gw_sys.get("cpu") or {}
+            pwr_src = raw_obj.get("power_source") or {}
+            pwr_thr = raw_obj.get("power_throttled") or {}
+            cell_sim = raw_obj.get("cellular_sim") or {}
+            sig_obj = cell_sim.get("signal") or {}
+            modem_usb = raw_obj.get("modem_usb") or {}
+            nvr_obj = raw_obj.get("nvr_surveillance") or {}
+
+            temp_c = cpu_obj.get("temperature_c")
+            csq = sig_obj.get("csq")
+            is_mains = pwr_src.get("is_mains_online")
+            batt_pct = pwr_src.get("battery_percent")
+            uv_now = pwr_thr.get("undervoltage_now")
+            sim_ok = cell_sim.get("sim_inserted")
+            modem_ok = modem_usb.get("connected")
+            nvr_status = nvr_obj.get("status")
+
+            dev_cpu = float(sh_item["cpu"]) if isinstance(sh_item.get("cpu"), (int, float)) else None
+            dev_ram = float(sh_item["ram"]) if isinstance(sh_item.get("ram"), (int, float)) else None
+            dev_disk = float(sh_item["sd_percent"]) if isinstance(sh_item.get("sd_percent"), (int, float)) else None
+            dev_flash = float(sh_item["sd_health_percent"]) if isinstance(sh_item.get("sd_health_percent"), (int, float)) else None
+            dev_pwr = str(sh_item.get("power_status") or "")
+            dev_temp = float(temp_c) if temp_c is not None else None
+
+            # Build exact plain-English cause & description for non-offline categories
+            if not is_offline:
+                if cat in ("hardware_issue", "system_critical", "system_warning"):
+                    hw_eval = evaluate_hardware_health(sh_item, sh_entry.get("raw_payload") or sh_entry.get("raw"))
+                    cause_severity = hw_eval["severity"]
+                    reason = hw_eval["cause_label"]
+                    reason_desc = hw_eval["summary"] or reason_desc
+                elif cat in ("cellular_issue", "cellular_sim_issue", "modem_disconnected"):
+                    cause_severity = "critical" if (cat == "modem_disconnected" or cel_item.get("cpu_modem") != "Connected") else "warning"
+                    if cel_item.get("cpu_modem") != "Connected":
+                        reason = "Modem USB Disconnected"
+                        reason_desc = "Gateway cannot communicate with 4G USB modem"
+                    else:
+                        reason = "Cellular / SIM Not Ready"
+                        reason_desc = f"SIM: {cel_item.get('sim_status') or 'Not Ready'} • Provider: {cel_item.get('provider') or '-'}"
+                elif cat == "dvr_not_recording":
+                    cause_severity = "warning"
+                    reason = "DVR Not Recording"
+                    rec_txt = dvr_item.get("recording_status") or "0/0"
+                    cam_on = dvr_item.get("kamera_online") or 0
+                    cam_tot = dvr_item.get("total_kamera") or 0
+                    reason_desc = f"Recording: {rec_txt} • Cameras Online: {cam_on}/{cam_tot}"
+                elif cat == "dvr_disconnected":
+                    cause_severity = "critical"
+                    reason = "DVR / NVR Disconnected"
+                    nvr_mod = dvr_item.get("dvr_model") or "NVR"
+                    nvr_ip = dvr_item.get("ip_address") or "-"
+                    reason_desc = f"Cannot reach {nvr_mod} ({nvr_ip}) via LAN"
+                elif cat == "dvr_issue":
+                    if dvr_item.get("cpu_dvr") != "Connected":
+                        cause_severity = "critical"
+                        reason = "DVR / NVR Disconnected"
+                        nvr_mod = dvr_item.get("dvr_model") or "NVR"
+                        nvr_ip = dvr_item.get("ip_address") or "-"
+                        reason_desc = f"Cannot reach {nvr_mod} ({nvr_ip}) via LAN"
+                    else:
+                        cause_severity = "warning"
+                        reason = "DVR Not Recording"
+                        rec_txt = dvr_item.get("recording_status") or "0/0"
+                        cam_on = dvr_item.get("kamera_online") or 0
+                        cam_tot = dvr_item.get("total_kamera") or 0
+                        reason_desc = f"Recording: {rec_txt} • Cameras Online: {cam_on}/{cam_tot}"
+
+            badges: List[Dict[str, str]] = []
+            if dev_temp is not None:
+                tv = round(float(dev_temp), 1)
+                tone = "critical" if tv >= 85.0 else ("warning" if tv >= 75.0 else "ok")
+                badges.append({"label": f"Temp {tv}°C", "tone": tone})
+            if cat in ("hardware_issue", "system_critical", "system_warning"):
+                if dev_cpu is not None:
+                    cv_cpu = round(dev_cpu, 1)
+                    tone = "critical" if cv_cpu >= 90.0 else ("warning" if cv_cpu >= 80.0 else "ok")
+                    badges.append({"label": f"CPU {cv_cpu}%", "tone": tone})
+                if dev_ram is not None:
+                    rv = round(dev_ram, 1)
+                    tone = "critical" if rv >= 90.0 else ("warning" if rv >= 80.0 else "ok")
+                    badges.append({"label": f"RAM {rv}%", "tone": tone})
+                if dev_disk is not None:
+                    dv = round(dev_disk, 1)
+                    tone = "critical" if dv >= 95.0 else "ok"
+                    badges.append({"label": f"Disk {dv}%", "tone": tone})
+                if dev_flash is not None and str(sh_item.get("sd_health") or "Good") in ("Warning", "Critical"):
+                    fv = round(dev_flash)
+                    tone = "critical" if str(sh_item.get("sd_health")) == "Critical" else "warning"
+                    badges.append({"label": f"Storage Health {fv}%", "tone": tone})
+            if cat in ("dvr_not_recording", "dvr_disconnected", "dvr_issue"):
+                cam_on = dvr_item.get("kamera_online") or 0
+                cam_tot = dvr_item.get("total_kamera") or 0
+                if cam_tot > 0:
+                    badges.append({"label": f"Cam {cam_on}/{cam_tot}", "tone": "ok" if cam_on == cam_tot else "warning"})
+                rec_txt = str(dvr_item.get("recording_status") or "").strip()
+                if rec_txt:
+                    badges.append({"label": rec_txt, "tone": "critical" if "0/" in rec_txt or "Not" in rec_txt else "warning"})
+                if dvr_item.get("cpu_dvr") != "Connected":
+                    badges.append({"label": "DVR Disconnected", "tone": "critical"})
+            pwr_st = str(sh_item.get("power_status") or "")
+            if is_mains is False or pwr_st == "Discharging":
+                badges.append({"label": f"On Battery ({batt_pct}%)" if batt_pct is not None else "On Battery", "tone": "critical"})
+            elif pwr_st == "Voltage Drop" or uv_now is True or pwr_src.get("undervoltage_now") is True:
+                badges.append({"label": "Voltage Drop", "tone": "warning"})
+            elif pwr_st in ("Normal", "Charging", "Full") and cat == "offline":
+                badges.append({"label": f"Power: {pwr_st}", "tone": "ok"})
+            if cat in ("offline", "cellular_issue", "cellular_sim_issue", "modem_disconnected"):
+                rsrp_val: Optional[float] = None
+                d_rsrp = cel_detail.get("signal_strength", {}).get("rsrp")
+                if isinstance(d_rsrp, (int, float)):
+                    rsrp_val = float(d_rsrp)
+                else:
+                    rsrp_raw = str(cel_item.get("signal_rsrp", ""))
+                    if "dBm" in rsrp_raw:
+                        try:
+                            rsrp_val = float(rsrp_raw.replace("dBm", "").strip())
+                        except ValueError:
+                            rsrp_val = None
+                    elif isinstance(sig_obj.get("rsrp_dbm"), (int, float)):
+                        rsrp_val = float(sig_obj["rsrp_dbm"])
+                    elif isinstance(sig_obj.get("rssi_dbm"), (int, float)):
+                        rsrp_val = float(sig_obj["rssi_dbm"])
+                if rsrp_val is not None and -140 <= rsrp_val <= -30:
+                    ri = int(round(rsrp_val))
+                    if ri >= -85:
+                        q_lbl, q_tone = "Excellent", "ok"
+                    elif ri >= -95:
+                        q_lbl, q_tone = "Good", "ok"
+                    elif ri >= -105:
+                        q_lbl, q_tone = "Fair", "warning"
+                    else:
+                        q_lbl, q_tone = "Poor", "critical"
+                    badges.append({"label": f"Signal {ri} dBm ({q_lbl})", "tone": q_tone})
+                elif csq is not None and int(csq) == 99:
+                    badges.append({"label": "No Signal", "tone": "critical"})
+            if modem_ok is False:
+                badges.append({"label": "Modem Disconnected", "tone": "critical"})
+            if sim_ok is True and cat in ("offline", "cellular_issue", "cellular_sim_issue"):
+                badges.append({"label": "SIM Active", "tone": "ok"})
+            elif sim_ok is False:
+                badges.append({"label": "SIM Not Ready", "tone": "critical"})
+            if nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE"):
+                badges.append({"label": f"NVR {nvr_status}", "tone": "critical"})
+
+            offline_entries.append({
+                "device_uuid": dev_uuid,
+                "gateway_id": dev_id,
+                "location": location,
+                "client_name": client_name,
+                "variant": variant,
+                "last_seen_epoch": float(last_seen) if last_seen else 0.0,
+                "last_seen_wib": last_seen_wib,
+                "offline_duration": dur_str,
+                "offline_minutes": round(offline_sec / 60.0, 1) if offline_sec is not None else None,
+                "cause_key": reason.lower().replace(" ", "_"),
+                "cause_label": reason,
+                "cause_severity": cause_severity,
+                "parameter_source": reason_desc[:85] + ("…" if len(reason_desc) > 85 else ""),
+                "evidence_badges": badges,
+                "raw_sys_logs": raw_obj.get("recent_system_logs") or raw_obj.get("system_logs") or raw_obj.get("logs") or [],
+                "last_temp_c": round(float(dev_temp), 1) if dev_temp is not None else None,
+                "last_csq": int(csq) if csq is not None else None,
+            })
+
+        # Fetch last 5 alerts per offline device in one fast SQL query
+        alerts_by_dev: Dict[str, List[Dict[str, str]]] = {}
+        if dev_uuids:
+            try:
+                with engine.connect() as conn:
+                    alert_rows = conn.execute(text("""
+                        SELECT ranked.dev_uuid, ranked.metric, ranked.description, ranked.status,
+                               (ranked.start_time + interval '7 hours') AS start_wib
+                        FROM (
+                            SELECT device_id::text AS dev_uuid, metric, description, status, start_time,
+                                   ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY start_time DESC) AS rn
+                            FROM gateway_incident_alerts
+                            WHERE device_id::text = ANY(:ids)
+                        ) ranked
+                        WHERE ranked.rn <= 5
+                        ORDER BY ranked.start_time DESC
+                    """), {"ids": dev_uuids}).fetchall()
+                    for du, met, desc, st, st_wib in alert_rows:
+                        alerts_by_dev.setdefault(du, []).append({
+                            "time_wib": st_wib.strftime("%d %b %H:%M WIB") if st_wib else "-",
+                            "metric": (met or "system").upper(),
+                            "message": desc or "-",
+                            "status": st or "-",
+                        })
+            except Exception as e:
+                logger.debug(f"Could not fetch offline device alerts: {e}")
+
+        cause_summary: Dict[str, int] = {}
+        devices_out: List[Dict[str, Any]] = []
+        offline_entries.sort(key=lambda x: x["last_seen_epoch"], reverse=True)
+
+        for entry in offline_entries:
+            du = entry["device_uuid"]
+            raw_sys_logs = entry.pop("raw_sys_logs", [])
+            entry.pop("last_seen_epoch", None)
+            recent_logs: List[Dict[str, str]] = []
+            if isinstance(raw_sys_logs, list) and len(raw_sys_logs) > 0:
+                for line in reversed(raw_sys_logs[-20:]):
+                    if isinstance(line, str) and line.strip():
+                        recent_logs.append({
+                            "time_wib": entry["last_seen_wib"],
+                            "metric": "DEVICE_LOG",
+                            "message": line.strip(),
+                            "status": "LOG",
+                        })
+            if not recent_logs:
+                # Fallback only when device has no recent_system_logs in its last MQTT payload
+                recent_logs = list(alerts_by_dev.get(du, []))[:3]
+            entry["recent_logs"] = recent_logs
+            cause_summary[entry["cause_label"]] = cause_summary.get(entry["cause_label"], 0) + 1
+            devices_out.append(entry)
+
+        return {
+            "total_offline": len(devices_out),
+            "cause_summary": cause_summary,
+            "devices": devices_out,
+            "updated_at": datetime.now(WIB).strftime("%d %b %Y, %H:%M:%S WIB"),
         }
 
 

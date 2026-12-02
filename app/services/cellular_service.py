@@ -399,7 +399,7 @@ class CellularService:
         # Historical and latest telemetry snapshots are already persisted in PostgreSQL (GatewayTelemetryHistory).
         pass
 
-    ONLINE_TIMEOUT_SECONDS = 3600  # 1 Jam (3600 detik). Jika data telemetri berhenti > 1 jam, status menjadi Offline
+    ONLINE_TIMEOUT_SECONDS = 900  # 15 Menit (900 detik), sinkron dengan Layer-2 HostProbe (MQTT_SILENT_MINUTES = 15)
 
     @staticmethod
     def _parse_payload_epoch(payload: Dict[str, Any]) -> float:
@@ -2121,7 +2121,44 @@ class CellularService:
         detail["evidence_badge"] = evidence_badge
         detail["evidence_verdict"] = evidence_verdict
         from app.services.host_probe_service import host_probe_service
+        from app.services.system_health_service import system_health_service, build_factual_condition
         host_probe_service.apply_agent_down_override(detail, dev_id, is_online=is_online_now)
+
+        g_live = self._live_gateways.get(dev_id, {})
+        c_item = g_live.get("item", {})
+        sh_live = system_health_service._live_gateways.get(dev_id, {})
+        t_item = sh_live.get("table_item", c_item)
+        cond = build_factual_condition(
+            table_item=t_item,
+            raw_payload=raw_payload,
+            dev_id=dev_id,
+            is_offline=(not is_online_now),
+            last_seen_epoch=g_live.get("last_seen_epoch"),
+        )
+        if is_online_now:
+            modem_ok = c_item.get("cpu_modem") == "Connected"
+            sim_st = str(c_item.get("sim_status", "")).lower()
+            is_sim_ok = any(k in sim_st for k in ["ready", "aktif", "active"])
+            if not modem_ok:
+                cond["condition_label"] = "Modem USB Disconnected"
+                cond["condition_desc"] = "Gateway CPU cannot communicate with 4G USB modem"
+                cond["condition_severity"] = "critical"
+            elif not is_sim_ok:
+                cond["condition_label"] = "SIM Card Not Ready"
+                cond["condition_desc"] = f"SIM status: {c_item.get('sim_status') or 'Not Ready'} • Provider: {c_item.get('provider') or '-'}"
+                cond["condition_severity"] = "warning"
+            else:
+                cond["condition_label"] = "Cellular Connected"
+                cond["condition_desc"] = f"{c_item.get('provider') or 'Cellular'} • {c_item.get('signal_rsrp') or '-'} ({c_item.get('signal_quality') or 'OK'})"
+                cond["condition_severity"] = "ok"
+
+        detail["condition_label"] = cond["condition_label"]
+        detail["condition_desc"] = cond["condition_desc"]
+        detail["condition_severity"] = cond["condition_severity"]
+        detail["offline_duration"] = cond["offline_duration"]
+        detail["last_seen_wib"] = cond["last_seen_wib"]
+        detail["evidence_badges"] = cond["evidence_badges"]
+        detail["recent_logs"] = cond["recent_logs"]
 
         return detail
 

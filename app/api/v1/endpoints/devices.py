@@ -1015,12 +1015,13 @@ def trigger_lazy_probe_cycle(
 @router.post("/{device_id}/probe")
 def probe_single_device(
     device_id: str,
+    deep: bool = Query(False, description="If true and host is reachable, run strict read-only SSH check for nms.py"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """
     Manual on-demand TCP:ssh_port + SSH banner check for a single device (no username/password needed).
-    Hidden from UI for now; returns reachability, latency_ms, ssh_banner, and 2-layer verdict (ONLINE / AGENT_DOWN / OFFLINE).
+    When `deep=true` and host is reachable, runs a strict read-only `pgrep -af nms.py` + `uptime` check via SSH.
     """
     from app.services.host_probe_service import host_probe_service
 
@@ -1035,5 +1036,5 @@ def probe_single_device(
     if not dev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
 
-    result = host_probe_service.probe_device_now(db, dev)
+    result = host_probe_service.probe_device_now(db, dev, deep=deep)
     return {"status": True, "data": result}

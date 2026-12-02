@@ -11,6 +11,304 @@ from app.services.aiops_diagnostics_service import aiops_diagnostics_service
 logger = logging.getLogger("system-health-service")
 
 
+def evaluate_hardware_health(
+    table_item: Dict[str, Any],
+    raw_payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Single Source of Truth for online SmartBox hardware/OS health evaluation.
+    Used consistently by SystemHealthService and OverviewService.
+    Flags a real Hardware Issue when any of these live metrics exceed safe thresholds:
+      - CPU >= 90%
+      - RAM >= 90%
+      - CPU Temp >= 80°C
+      - Disk Usage >= 95%
+      - SD / Flash Health is Warning or Critical (wear life < 90%)
+      - Power Status is Discharging (running on backup battery)
+    """
+    raw = raw_payload if isinstance(raw_payload, dict) else {}
+    cpu = float(table_item.get("cpu")) if isinstance(table_item.get("cpu"), (int, float)) else None
+    ram = float(table_item.get("ram")) if isinstance(table_item.get("ram"), (int, float)) else None
+    disk = float(table_item.get("sd_percent")) if isinstance(table_item.get("sd_percent"), (int, float)) else None
+    flash_pct = (
+        float(table_item.get("sd_health_percent"))
+        if isinstance(table_item.get("sd_health_percent"), (int, float))
+        else None
+    )
+    sd_health = str(table_item.get("sd_health") or "Good")
+    power_status = str(table_item.get("power_status") or "Normal")
+    raw_temp = (raw.get("gateway_system") or {}).get("cpu", {}).get("temperature_c")
+    temp = float(raw_temp) if isinstance(raw_temp, (int, float)) else None
+
+    triggers: List[str] = []
+    if cpu is not None and cpu >= 90.0:
+        triggers.append("High CPU")
+    if ram is not None and ram >= 90.0:
+        triggers.append("High RAM")
+    if temp is not None and temp >= 80.0:
+        triggers.append("High Temperature")
+    if disk is not None and disk >= 95.0:
+        triggers.append("Disk Full")
+    if sd_health in ("Warning", "Critical"):
+        triggers.append("Storage Health Warning")
+    if power_status == "Discharging":
+        triggers.append("Running on Battery")
+
+    parts: List[str] = []
+    if cpu is not None:
+        parts.append(f"CPU {round(cpu, 1)}%")
+    if ram is not None:
+        parts.append(f"RAM {round(ram, 1)}%")
+    if temp is not None:
+        parts.append(f"Temp {round(temp, 1)}°C")
+    if disk is not None:
+        parts.append(f"Disk {round(disk, 1)}%")
+    if flash_pct is not None and sd_health in ("Warning", "Critical"):
+        parts.append(f"Storage Health {round(flash_pct)}%")
+
+    is_critical = (
+        (cpu is not None and cpu >= 90.0)
+        or (ram is not None and ram >= 95.0)
+        or (temp is not None and temp >= 85.0)
+        or (disk is not None and disk >= 95.0)
+        or sd_health == "Critical"
+    )
+
+    return {
+        "is_issue": len(triggers) > 0,
+        "severity": "critical" if is_critical else "warning",
+        "triggers": triggers,
+        "cause_label": " + ".join(triggers) if triggers else "Healthy",
+        "summary": " • ".join(parts),
+        "metrics": {
+            "cpu": cpu,
+            "ram": ram,
+            "temp": temp,
+            "disk": disk,
+            "flash_pct": flash_pct,
+            "sd_health": sd_health,
+            "power_status": power_status,
+        },
+    }
+
+
+def _fmt_dur_compact(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return f"{sec}s"
+    mins = sec // 60
+    if mins < 60:
+        return f"{mins}m"
+    hrs = mins // 60
+    rem_m = mins % 60
+    if hrs < 24:
+        return f"{hrs}h {rem_m}m" if rem_m else f"{hrs}h"
+    days = hrs // 24
+    rem_h = hrs % 24
+    return f"{days}d {rem_h}h" if rem_h else f"{days}d"
+
+
+def build_factual_condition(
+    table_item: Dict[str, Any],
+    raw_payload: Optional[Dict[str, Any]],
+    dev_id: str,
+    is_offline: bool,
+    last_seen_epoch: Optional[float] = None,
+    scope: str = "all",
+) -> Dict[str, Any]:
+    """
+    Single Source of Truth for factual, plain-English condition, evidence badges,
+    and full 20-line device logs.
+    scope: "all" (Overview), "system" (System Health), "cellular", "dvr"
+    """
+    raw_obj = raw_payload if isinstance(raw_payload, dict) else {}
+    now_ts = time.time()
+    offline_sec = max(0.0, now_ts - float(last_seen_epoch)) if last_seen_epoch else None
+    dur_str = _fmt_dur_compact(offline_sec) if offline_sec is not None else "Never"
+    last_seen_wib = (
+        datetime.fromtimestamp(float(last_seen_epoch), tz=WIB).strftime("%d %b %Y, %H:%M WIB")
+        if last_seen_epoch
+        else "Never received"
+    )
+
+    gw_sys = raw_obj.get("gateway_system") or {}
+    cpu_obj = gw_sys.get("cpu") or {}
+    pwr_src = raw_obj.get("power_source") or {}
+    pwr_thr = raw_obj.get("power_throttled") or {}
+    cell_sim = raw_obj.get("cellular_sim") or {}
+    sig_obj = cell_sim.get("signal") or {}
+    modem_usb = raw_obj.get("modem_usb") or {}
+    nvr_obj = raw_obj.get("nvr_surveillance") or {}
+
+    temp_c = cpu_obj.get("temperature_c")
+    csq = sig_obj.get("csq")
+    is_mains = pwr_src.get("is_mains_online")
+    batt_pct = pwr_src.get("battery_percent")
+    uv_now = pwr_thr.get("undervoltage_now") or pwr_src.get("undervoltage_now")
+    sim_ok = cell_sim.get("sim_inserted")
+    modem_ok = modem_usb.get("connected")
+    nvr_status = nvr_obj.get("status")
+    pwr_st = str(table_item.get("power_status") or "")
+
+    hw_eval = evaluate_hardware_health(table_item, raw_obj)
+
+    if is_offline:
+        diag = aiops_diagnostics_service.get_diagnostics(
+            payload=raw_obj,
+            is_online=False,
+            box_type=str(table_item.get("type") or "SmartBox"),
+        )
+        from app.services.host_probe_service import host_probe_service
+        host_probe_service.apply_agent_down_override(diag, dev_id, is_online=False)
+        raw_reason = str(diag.get("reason") or "")
+        raw_cat = str(diag.get("category") or "").lower()
+        layer_st = str(diag.get("layer_status") or "")
+
+        if not last_seen_epoch:
+            label = "No Data Received"
+            desc = "No telemetry payload has been received yet"
+            severity = "neutral"
+        elif layer_st == "AGENT_DOWN":
+            label = "Agent Down (Host Alive)"
+            desc = "Host responds to SSH probe, but MQTT telemetry stopped"
+            severity = "warning"
+        elif raw_cat == "power_battery" or "lampu" in raw_reason.lower() or "undervoltage" in raw_reason.lower():
+            label = "Power / Voltage Drop"
+            desc = "Last payload reported power loss, battery discharge, or low voltage"
+            severity = "critical"
+        elif raw_cat == "thermal" or "overheat" in raw_reason.lower() or "suhu" in raw_reason.lower():
+            label = "High Temperature"
+            desc = (
+                f"Last recorded CPU temperature reached {round(float(temp_c), 1)}°C"
+                if temp_c is not None
+                else "Last recorded CPU temperature exceeded safe threshold"
+            )
+            severity = "critical"
+        elif scope == "system":
+            r_low = raw_reason.lower()
+            is_conn_issue = (
+                raw_cat in ("sim_error", "modem_usb", "signal_loss")
+                or any(k in r_low for k in ("sim", "modem usb", "paket data", "internet", "sinyal"))
+            )
+            if is_conn_issue:
+                label = "Connection Lost"
+                desc = "Hardware was normal in last payload; network connection dropped — check Cellular for details"
+                severity = "warning"
+            else:
+                label = "Last Hardware Normal"
+                desc = f"All hardware sensors were normal in the last payload; no telemetry for {dur_str}"
+                severity = "neutral"
+        elif raw_cat == "sim_error" or "sim" in raw_reason.lower():
+            label = "SIM Not Detected"
+            desc = "Last payload reported SIM missing or unreadable"
+            severity = "warning"
+        elif raw_cat == "modem_usb" or "modem usb" in raw_reason.lower():
+            label = "Modem USB Disconnected"
+            desc = "Last payload reported USB modem communication lost"
+            severity = "critical"
+        elif "paket data" in raw_reason.lower() or "internet" in raw_reason.lower():
+            label = "Cellular Data / Internet Lost"
+            desc = "Signal & SIM active, but cellular internet data flow failed"
+            severity = "warning"
+        elif raw_cat == "signal_loss" or "sinyal" in raw_reason.lower():
+            label = "Weak / Lost Signal"
+            desc = "Last payload reported weak or lost cellular RF signal"
+            severity = "warning"
+        elif raw_cat == "watchdog_relay" or "watchdog" in raw_reason.lower() or "surge" in raw_reason.lower():
+            label = "Watchdog / NVR Alert"
+            desc = "Last payload recorded a watchdog or NVR disconnect event"
+            severity = "warning"
+        else:
+            label = "Last Telemetry Normal"
+            desc = f"All sensors were normal in the last payload; no MQTT for {dur_str}"
+            severity = "neutral"
+    else:
+        if hw_eval["is_issue"]:
+            label = hw_eval["cause_label"]
+            desc = hw_eval["summary"] or "Hardware threshold exceeded"
+            severity = hw_eval["severity"]
+        else:
+            label = "Healthy"
+            desc = "All hardware, power, and storage sensors within safe range"
+            severity = "ok"
+
+    # Cross-module evidence badges (Temp, Power, Signal dBm, SIM, Modem, Storage Health, NVR)
+    badges: List[Dict[str, str]] = []
+    if temp_c is not None:
+        tv = round(float(temp_c), 1)
+        tone = "critical" if tv >= 85.0 else ("warning" if tv >= 75.0 else "ok")
+        badges.append({"label": f"Temp {tv}°C", "tone": tone})
+    if is_mains is False or pwr_st == "Discharging":
+        badges.append({"label": f"On Battery ({batt_pct}%)" if batt_pct is not None else "On Battery", "tone": "critical"})
+    elif pwr_st == "Voltage Drop" or uv_now is True:
+        badges.append({"label": "Voltage Drop", "tone": "warning"})
+    elif pwr_st in ("Normal", "Charging", "Full"):
+        badges.append({"label": f"Power: {pwr_st}", "tone": "ok"})
+
+    # Signal, Modem, SIM badges (only for cross-module or cellular scope, not System Health)
+    if scope != "system":
+        rsrp_val: Optional[float] = None
+        if isinstance(sig_obj.get("rsrp_dbm"), (int, float)):
+            rsrp_val = float(sig_obj["rsrp_dbm"])
+        elif isinstance(sig_obj.get("rssi_dbm"), (int, float)):
+            rsrp_val = float(sig_obj["rssi_dbm"])
+        elif csq is not None and 0 <= int(csq) <= 31:
+            rsrp_val = float(-113 + 2 * int(csq))
+        if rsrp_val is not None and -140 <= rsrp_val <= -30:
+            ri = int(round(rsrp_val))
+            if ri >= -85:
+                q_lbl, q_tone = "Excellent", "ok"
+            elif ri >= -95:
+                q_lbl, q_tone = "Good", "ok"
+            elif ri >= -105:
+                q_lbl, q_tone = "Fair", "warning"
+            else:
+                q_lbl, q_tone = "Poor", "critical"
+            badges.append({"label": f"Signal {ri} dBm ({q_lbl})", "tone": q_tone})
+        elif csq is not None and int(csq) == 99:
+            badges.append({"label": "No Signal", "tone": "critical"})
+
+        if modem_ok is False:
+            badges.append({"label": "Modem Disconnected", "tone": "critical"})
+        if sim_ok is True:
+            badges.append({"label": "SIM Active", "tone": "ok"})
+        elif sim_ok is False:
+            badges.append({"label": "SIM Not Ready", "tone": "critical"})
+
+    if str(table_item.get("sd_health") or "Good") in ("Warning", "Critical"):
+        fl = table_item.get("sd_health_percent")
+        fl_txt = f" {round(float(fl))}%" if isinstance(fl, (int, float)) else ""
+        badges.append({
+            "label": f"Storage Health{fl_txt}",
+            "tone": "critical" if table_item.get("sd_health") == "Critical" else "warning",
+        })
+    if scope != "system" and nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
+        badges.append({"label": f"DVR {nvr_status}", "tone": "critical"})
+
+    # Full up to 20 lines of recent_system_logs directly from the SmartBox
+    raw_logs = raw_obj.get("recent_system_logs") or raw_obj.get("system_logs") or []
+    recent_logs: List[Dict[str, str]] = []
+    if isinstance(raw_logs, list):
+        for line in reversed(raw_logs[-20:]):
+            if isinstance(line, str) and line.strip():
+                recent_logs.append({
+                    "time_wib": last_seen_wib,
+                    "metric": "DEVICE_LOG",
+                    "message": line.strip(),
+                    "status": "LOG",
+                })
+
+    return {
+        "condition_label": label,
+        "condition_desc": desc,
+        "condition_severity": severity,
+        "hardware_issue": (not is_offline) and hw_eval["is_issue"],
+        "offline_duration": dur_str if is_offline else None,
+        "last_seen_wib": last_seen_wib,
+        "evidence_badges": badges,
+        "recent_logs": recent_logs,
+    }
+
 
 class SystemHealthService:
     """
@@ -316,6 +614,31 @@ class SystemHealthService:
             else (lan_ip if lan_ip else f"10.10.{len(self._live_gateways) + 1}.50"))
         )
 
+        # Auto-sync Inticomp VPN IP (interfaces.ppp10 -> devices.vpn_ip) throttled by in-memory cache
+        ppp10_ip = str((net_gw.get("interfaces") or {}).get("ppp10") or "").strip()
+        if ppp10_ip.startswith("10.1."):
+            if not hasattr(self, "_synced_vpn_ips"):
+                self._synced_vpn_ips = {}
+            if self._synced_vpn_ips.get(device_id) != ppp10_ip:
+                self._synced_vpn_ips[device_id] = ppp10_ip
+                try:
+                    from app.core.database import SessionLocal
+                    from sqlalchemy import text as _sa_text
+                    _db = SessionLocal()
+                    try:
+                        _db.execute(
+                            _sa_text(
+                                "UPDATE devices SET vpn_ip = :ip "
+                                "WHERE name = :dname AND (vpn_ip IS NULL OR vpn_ip <> :ip)"
+                            ),
+                            {"ip": ppp10_ip, "dname": device_id},
+                        )
+                        _db.commit()
+                    finally:
+                        _db.close()
+                except Exception:
+                    pass
+
         pwr_data = self._parse_power_from_logs(box_type, log_lines)
 
         # Real-time System OS / Hardware failure from logs (crash, panic, OOM, persistent MQTT failure):
@@ -601,7 +924,7 @@ class SystemHealthService:
             "historical_downtimes": historical_downtimes,
         }
 
-    ONLINE_TIMEOUT_SECONDS = 3600  # 1 Jam (3600 detik). Jika data telemetri berhenti > 1 jam, status menjadi Offline
+    ONLINE_TIMEOUT_SECONDS = 900  # 15 Menit (900 detik), sinkron dengan Layer-2 HostProbe (MQTT_SILENT_MINUTES = 15)
 
     @staticmethod
     def _parse_payload_epoch(payload: Dict[str, Any]) -> float:
@@ -747,16 +1070,25 @@ class SystemHealthService:
         putih_online = sum(1 for g in putih_gws if g.get("status") == "Online")
         putih_offline = sum(1 for g in putih_gws if g.get("status") == "Offline")
 
+        hw_issue_cnt = 0
+        for g in gateways:
+            if g.get("status") == "Online":
+                if evaluate_hardware_health(g.get("table_item", {}), g.get("raw_payload"))["is_issue"]:
+                    hw_issue_cnt += 1
+        healthy_cnt = max(0, online_cnt - hw_issue_cnt)
+
         return {
             "total_gateways": total,
             "online": online_cnt,
             "online_percent": round((online_cnt / total) * 100.0, 1),
             "offline": offline_cnt,
             "offline_percent": round((offline_cnt / total) * 100.0, 1),
-            "healthy": online_cnt,
-            "healthy_percent": round((online_cnt / total) * 100.0, 1),
-            "warning": 0,
-            "warning_percent": 0.0,
+            "healthy": healthy_cnt,
+            "healthy_percent": round((healthy_cnt / total) * 100.0, 1),
+            "hardware_issue": hw_issue_cnt,
+            "hardware_issue_percent": round((hw_issue_cnt / total) * 100.0, 1),
+            "warning": hw_issue_cnt,
+            "warning_percent": round((hw_issue_cnt / total) * 100.0, 1),
             "critical": offline_cnt,
             "critical_percent": round((offline_cnt / total) * 100.0, 1),
             "smartbox_hitam": {
@@ -990,12 +1322,31 @@ class SystemHealthService:
 
         if status and status not in ["Semua Status", "All", "All Statuses"]:
             s = status.strip().lower()
-            filtered = [
-                g for g in filtered
-                if g["status"].lower() == s
-                or (s == "online" and g["status"].lower() in ("online", "healthy"))
-                or (s == "offline" and g["status"].lower() in ("offline", "critical"))
-            ]
+            if s in ("hardware_issue", "hardware issue", "issue", "warning"):
+                filtered = [
+                    g for g in filtered
+                    if g["status"].lower() in ("online", "healthy")
+                    and evaluate_hardware_health(
+                        g,
+                        self._live_gateways.get(g["id"], {}).get("raw_payload"),
+                    )["is_issue"]
+                ]
+            elif s == "healthy":
+                filtered = [
+                    g for g in filtered
+                    if g["status"].lower() in ("online", "healthy")
+                    and not evaluate_hardware_health(
+                        g,
+                        self._live_gateways.get(g["id"], {}).get("raw_payload"),
+                    )["is_issue"]
+                ]
+            else:
+                filtered = [
+                    g for g in filtered
+                    if g["status"].lower() == s
+                    or (s == "online" and g["status"].lower() in ("online", "healthy"))
+                    or (s == "offline" and g["status"].lower() in ("offline", "critical"))
+                ]
 
         filtered = self._apply_sorting(filtered, sort_by, sort_order)
 
@@ -1005,7 +1356,27 @@ class SystemHealthService:
         start_idx = (page - 1) * page_size
         end_idx = min(start_idx + page_size, total_items)
 
-        items_slice = filtered[start_idx:end_idx]
+        items_slice = []
+        for row_item in filtered[start_idx:end_idx]:
+            entry = dict(row_item)
+            g_live = self._live_gateways.get(entry["id"], {})
+            is_off = str(entry.get("status", "")).lower() == "offline"
+            cond = build_factual_condition(
+                table_item=entry,
+                raw_payload=g_live.get("raw_payload"),
+                dev_id=entry["id"],
+                is_offline=is_off,
+                last_seen_epoch=g_live.get("last_seen_epoch"),
+                scope="system",
+            )
+            entry["condition_label"] = cond["condition_label"]
+            entry["condition_desc"] = cond["condition_desc"]
+            entry["condition_severity"] = cond["condition_severity"]
+            entry["hardware_issue"] = cond["hardware_issue"]
+            entry["offline_duration"] = cond["offline_duration"]
+            raw_p = g_live.get("raw_payload") or {}
+            entry["cpu_temp"] = (raw_p.get("gateway_system") or {}).get("cpu", {}).get("temperature_c")
+            items_slice.append(entry)
 
         return {
             "items": items_slice,
@@ -1070,6 +1441,8 @@ class SystemHealthService:
         t = str(text)
 
         # Power & undervoltage
+        t = re.sub(r'Suhu\s+CPU\s+gateway\s+mencapai\s*([0-9\.]+°?C)\s*\(Batas\s+normal\s*<\s*([0-9\.]+°?C)\)\.?', r'Gateway CPU temperature reached \1 (Normal limit < \2).', t, flags=re.IGNORECASE)
+        t = re.sub(r'Suhu\s+CPU\s+gateway\s+mencapai\s*([0-9\.]+°?C)', r'Gateway CPU temperature reached \1', t, flags=re.IGNORECASE)
         t = re.sub(r'Terdeteksi\s+tegangan\s+listrik\s+drop\s*\((.*?)\)\s+pada\s+adaptor\s+gateway!?', r'Detected power voltage drop (\1) on gateway adapter!', t, flags=re.IGNORECASE)
         t = re.sub(r'Catu\s+daya\s+adaptor\s+drop\s+di\s+bawah\s+([0-9\.]+V)', r'Adapter power supply dropped below \1', t, flags=re.IGNORECASE)
         t = re.sub(r'Adaptor\s+Listrik\s+Drop\s*/\s*Goyang', 'Power Adapter Voltage Dropped / Unstable', t, flags=re.IGNORECASE)
@@ -1610,95 +1983,37 @@ class SystemHealthService:
                     log_epoch = payload_epoch
                     ts = payload_wib_str
 
-            if "CPU:" in line or "RAM:" in line or "Power:" in line:
-                cpu_m = re.search(r"CPU:\s*([^\|]+)", line)
-                ram_m = re.search(r"RAM:\s*([^\|]+)", line)
-                pwr_m = re.search(r"Power:\s*([^\|]+)", line)
-                disk_m = re.search(r"Disk/\s*:\s*([^\|]+)", line)
-                flash_m = re.search(r"Flash:\s*([^\|]+)", line)
+            # Only include real alert / warning / error lines from recent_system_logs
+            # (Skip routine [MQTT OK] telemetry heartbeats — those belong in Hardware Status & System Logs)
+            line_lower = line.lower()
+            if "[mqtt ok]" in line_lower:
+                continue
 
-                if cpu_m:
-                    cpu_txt = cpu_m.group(1).strip()
-                    is_hot = "°C" in cpu_txt and any(int(float(x)) >= 75 for x in re.findall(r"(\d+(?:\.\d+)?)°C", cpu_txt))
-                    real_events.append({
-                        "id": f"log-cpu-{idx}",
-                        "title": f"CPU Telemetry & Temperature: {cpu_txt}",
-                        "time": ts,
-                        "status": "warning" if is_hot else "success",
-                        "epoch": log_epoch,
-                    })
-
-                if pwr_m:
-                    pwr_txt = pwr_m.group(1).strip()
-                    is_ac = "AC" in pwr_txt
-                    real_events.append({
-                        "id": f"log-pwr-{idx}",
-                        "title": f"Power System Status: {pwr_txt}",
-                        "time": ts,
-                        "status": "success" if is_ac else "warning",
-                        "epoch": log_epoch,
-                    })
-
-                if disk_m or flash_m:
-                    storage_parts = []
-                    if disk_m:
-                        storage_parts.append(f"Storage {disk_m.group(1).strip()}")
-                    if flash_m:
-                        storage_parts.append(f"eMMC/Flash {flash_m.group(1).strip()}")
-                    storage_str = " | ".join(storage_parts)
-                    real_events.append({
-                        "id": f"log-disk-{idx}",
-                        "title": f"Storage Status: {storage_str}",
-                        "time": ts,
-                        "status": "warning" if "[WARN" in line else "success",
-                        "epoch": log_epoch,
-                    })
-            elif any(k in line.lower() for k in ["reboot", "power", "temperature", "throttling", "oom", "disk", "flash", "kapasitas", "tegangan"]):
+            is_alert_line = (
+                "[warn" in line_lower
+                or "[err" in line_lower
+                or "[crit" in line_lower
+                or "[alert" in line_lower
+                or any(k in line_lower for k in ["reboot", "throttling", "oom", "panic", "undervoltage", "voltage drop", "tegangan"])
+            )
+            if is_alert_line:
                 # Skip camera/NVR/modem alerts from System Health
-                if any(c in line.lower() for c in ["kamera", "camera", "nvr", "harddisk", "cctv", "modem", "sim:"]):
+                if any(c in line_lower for c in ["kamera", "camera", "nvr", "dvr", "harddisk", "cctv", "modem", "sim:", "seluler", "cellular"]):
                     continue
                 clean_text = re.sub(r"^\[.*?\]\s*(\[.*?\]\s*)*", "", line).strip()
+                if not clean_text:
+                    continue
                 trans_text = self._translate_log_to_en(clean_text)
                 real_events.append({
                     "id": f"log-alert-{idx}",
                     "title": trans_text,
                     "time": ts,
-                    "status": "warning" if "[WARN" in line else "error" if "[ERR" in line else "info",
+                    "status": "error" if ("[err" in line_lower or "[crit" in line_lower or "panic" in line_lower or "oom" in line_lower) else "warning",
                     "epoch": log_epoch,
                 })
 
             if len(real_events) >= 30:
                 break
-
-        # Fallback if no logs available today: provide authentic device status snapshot
-        if not real_events:
-            c_pct = detail.get("cpu_percent", 25)
-            r_pct = detail.get("ram_percent", 35)
-            s_pct = detail.get("sd_percent", 50)
-            h_stat = detail.get("sd_health", {}).get("status", "Good")
-            temp = detail.get("sd_health", {}).get("temperature", "45°C")
-
-            real_events.append({
-                "id": "evt-live-cpu",
-                "title": f"Processor Load & CPU Temperature: CPU {c_pct}% ({temp})",
-                "time": payload_wib_str,
-                "status": "success" if c_pct < 75 else "warning",
-                "epoch": payload_epoch,
-            })
-            real_events.append({
-                "id": "evt-live-ram",
-                "title": f"Memory RAM Utilization: {r_pct}% in-use",
-                "time": payload_wib_str,
-                "status": "success" if r_pct < 80 else "warning",
-                "epoch": payload_epoch,
-            })
-            real_events.append({
-                "id": "evt-live-storage",
-                "title": f"Storage Capacity & Health Status: {s_pct}% used ({h_stat})",
-                "time": payload_wib_str,
-                "status": "success" if h_stat == "Good" else "warning",
-                "epoch": payload_epoch,
-            })
 
         # Deduplicate events by normalized title to prevent identical alerts from appearing twice
         seen_titles = set()
@@ -1820,6 +2135,52 @@ class SystemHealthService:
         detail["evidence"] = aiops["evidence"]
         from app.services.host_probe_service import host_probe_service
         host_probe_service.apply_agent_down_override(detail, dev_id, is_online=is_online_now)
+
+        # Attach unified factual condition, cross-module evidence badges, 20-line device logs,
+        # and last recorded hardware snapshot (so offline devices show real last sensor values)
+        g_live = self._live_gateways.get(dev_id, {})
+        t_item = g_live.get("table_item", {})
+        cond = build_factual_condition(
+            table_item=t_item,
+            raw_payload=raw_payload,
+            dev_id=dev_id,
+            is_offline=(not is_online_now),
+            last_seen_epoch=g_live.get("last_seen_epoch"),
+            scope="system",
+        )
+        detail["condition_label"] = cond["condition_label"]
+        detail["condition_desc"] = cond["condition_desc"]
+        detail["condition_severity"] = cond["condition_severity"]
+        detail["hardware_issue"] = cond["hardware_issue"]
+        detail["offline_duration"] = cond["offline_duration"]
+        detail["last_seen_wib"] = cond["last_seen_wib"]
+        detail["evidence_badges"] = cond["evidence_badges"]
+        detail["recent_logs"] = cond["recent_logs"]
+
+        raw_sys = (raw_payload or {}).get("gateway_system") or {}
+        raw_cpu = raw_sys.get("cpu") or {}
+        raw_mem = raw_sys.get("memory") or {}
+        raw_ifaces = (raw_sys.get("network_gateway") or {}).get("interfaces") or {}
+        ppp10_ip = raw_ifaces.get("ppp10")
+        if ppp10_ip and str(ppp10_ip).strip() not in ("", "-", "N/A"):
+            detail["vpn_ip"] = str(ppp10_ip).strip()
+        elif not detail.get("vpn_ip"):
+            detail["vpn_ip"] = None
+        detail["last_hardware_snapshot"] = {
+            "cpu_percent": t_item.get("cpu"),
+            "cpu_temp": raw_cpu.get("temperature_c"),
+            "ram_percent": t_item.get("ram"),
+            "ram_used_mb": raw_mem.get("used_mb"),
+            "ram_total_mb": raw_mem.get("total_mb"),
+            "disk_percent": t_item.get("sd_percent"),
+            "sd_used_gb": t_item.get("sd_used_gb"),
+            "sd_total_gb": t_item.get("sd_total_gb"),
+            "storage_health": t_item.get("sd_health"),
+            "storage_health_percent": t_item.get("sd_health_percent"),
+            "power_status": t_item.get("power_status"),
+            "battery_percent": t_item.get("battery_percent"),
+            "voltage": t_item.get("voltage"),
+        }
         return detail
 
     def get_gateway_detail(self, gateway_id: str) -> Dict[str, Any]:

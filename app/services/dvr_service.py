@@ -516,7 +516,7 @@ class DVRService:
             "last_recording_status": rec_status,
         }
 
-    ONLINE_TIMEOUT_SECONDS = 3600  # 1 Jam (3600 detik). Jika data telemetri berhenti > 1 jam, status menjadi Offline
+    ONLINE_TIMEOUT_SECONDS = 900  # 15 Menit (900 detik), sinkron dengan Layer-2 HostProbe (MQTT_SILENT_MINUTES = 15)
 
     @staticmethod
     def _parse_payload_epoch(payload: Dict[str, Any]) -> float:
@@ -1696,7 +1696,51 @@ class DVRService:
         detail["reason_desc"] = aiops["reason_desc"]
         detail["evidence"] = aiops["evidence"]
         from app.services.host_probe_service import host_probe_service
+        from app.services.system_health_service import system_health_service, build_factual_condition
         host_probe_service.apply_agent_down_override(detail, dev_id, is_online=is_online_now)
+
+        g_live = self._live_gateways.get(dev_id, {})
+        d_item = g_live.get("table_item", {})
+        sh_live = system_health_service._live_gateways.get(dev_id, {})
+        t_item = sh_live.get("table_item", d_item)
+        cond = build_factual_condition(
+            table_item=t_item,
+            raw_payload=raw_payload,
+            dev_id=dev_id,
+            is_offline=(not is_online_now),
+            last_seen_epoch=g_live.get("last_seen_epoch"),
+        )
+        if is_online_now:
+            dvr_ok = d_item.get("cpu_dvr") == "Connected"
+            rec_st = str(d_item.get("recording_status", ""))
+            is_rec = dvr_ok and ("0/" not in rec_st) and ("Recording" in rec_st)
+            cam_on = int(d_item.get("kamera_online") or 0)
+            cam_tot = int(d_item.get("total_kamera") or 0)
+            cam_off = int(d_item.get("kamera_offline") or 0) + int(d_item.get("kamera_no_video") or 0)
+            if not dvr_ok:
+                cond["condition_label"] = "DVR / NVR Disconnected"
+                cond["condition_desc"] = f"Gateway cannot reach {d_item.get('dvr_model') or 'NVR'} ({d_item.get('ip_address') or '-'}) via LAN"
+                cond["condition_severity"] = "critical"
+            elif not is_rec:
+                cond["condition_label"] = "DVR Not Recording"
+                cond["condition_desc"] = f"Recording status: {rec_st or '0/0'} • Cameras Online: {cam_on}/{cam_tot}"
+                cond["condition_severity"] = "warning"
+            elif cam_off > 0:
+                cond["condition_label"] = "Camera Offline / No Video"
+                cond["condition_desc"] = f"{cam_on}/{cam_tot} cameras online ({cam_off} offline / no video) • {rec_st}"
+                cond["condition_severity"] = "warning"
+            else:
+                cond["condition_label"] = "Recording Active"
+                cond["condition_desc"] = f"DVR connected • {cam_on}/{cam_tot} cameras online • {rec_st}"
+                cond["condition_severity"] = "ok"
+
+        detail["condition_label"] = cond["condition_label"]
+        detail["condition_desc"] = cond["condition_desc"]
+        detail["condition_severity"] = cond["condition_severity"]
+        detail["offline_duration"] = cond["offline_duration"]
+        detail["last_seen_wib"] = cond["last_seen_wib"]
+        detail["evidence_badges"] = cond["evidence_badges"]
+        detail["recent_logs"] = cond["recent_logs"]
 
         return detail
 
