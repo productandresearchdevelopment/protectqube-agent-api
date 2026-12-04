@@ -15,6 +15,13 @@ from app.models.base_models import Device
 
 logger = logging.getLogger(__name__)
 
+try:
+    from pathlib import Path as _Path
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(_Path(__file__).resolve().parents[2] / ".env", override=False)
+except Exception:
+    pass
+
 
 def _env_str(key: str, default: str = "") -> str:
     return (os.getenv(key) or default).strip()

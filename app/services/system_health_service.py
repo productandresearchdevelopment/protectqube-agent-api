@@ -172,6 +172,37 @@ def build_factual_condition(
             label = "Agent Down (Host Alive)"
             desc = "Host responds to SSH probe, but MQTT telemetry stopped"
             severity = "warning"
+        elif scope == "dvr":
+            if nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
+                label = "Last DVR Disconnected"
+                desc = f"DVR / NVR was unreachable in the last payload; device offline for {dur_str}"
+                severity = "critical"
+            else:
+                label = "Last DVR Normal"
+                desc = f"DVR & cameras were normal in the last payload; device offline for {dur_str}"
+                severity = "neutral"
+        elif scope == "cellular":
+            r_low = raw_reason.lower()
+            if raw_cat == "sim_error" or "sim" in r_low:
+                label = "SIM Not Detected"
+                desc = "Last payload reported SIM missing or unreadable"
+                severity = "warning"
+            elif raw_cat == "modem_usb" or "modem usb" in r_low:
+                label = "Modem USB Disconnected"
+                desc = "Last payload reported USB modem communication lost"
+                severity = "critical"
+            elif "paket data" in r_low or "internet" in r_low:
+                label = "Cellular Data / Internet Lost"
+                desc = "Signal & SIM active, but cellular internet data flow failed"
+                severity = "warning"
+            elif raw_cat == "signal_loss" or "sinyal" in r_low:
+                label = "Weak / Lost Signal"
+                desc = "Last payload reported weak or lost cellular RF signal"
+                severity = "warning"
+            else:
+                label = "Last Cellular Normal"
+                desc = f"Cellular link was normal in the last payload; no telemetry for {dur_str}"
+                severity = "neutral"
         elif raw_cat == "power_battery" or "lampu" in raw_reason.lower() or "undervoltage" in raw_reason.lower():
             label = "Power / Voltage Drop"
             desc = "Last payload reported power loss, battery discharge, or low voltage"
@@ -184,6 +215,10 @@ def build_factual_condition(
                 else "Last recorded CPU temperature exceeded safe threshold"
             )
             severity = "critical"
+        elif raw_cat == "watchdog_relay" or "watchdog" in raw_reason.lower():
+            label = "Watchdog Reboot"
+            desc = "Hardware watchdog relay triggered a device reboot in the last payload"
+            severity = "warning"
         elif scope == "system":
             r_low = raw_reason.lower()
             is_conn_issue = (
@@ -214,10 +249,6 @@ def build_factual_condition(
             label = "Weak / Lost Signal"
             desc = "Last payload reported weak or lost cellular RF signal"
             severity = "warning"
-        elif raw_cat == "watchdog_relay" or "watchdog" in raw_reason.lower() or "surge" in raw_reason.lower():
-            label = "Watchdog / NVR Alert"
-            desc = "Last payload recorded a watchdog or NVR disconnect event"
-            severity = "warning"
         else:
             label = "Last Telemetry Normal"
             desc = f"All sensors were normal in the last payload; no MQTT for {dur_str}"
@@ -232,28 +263,30 @@ def build_factual_condition(
             desc = "All hardware, power, and storage sensors within safe range"
             severity = "ok"
 
-    # Cross-module evidence badges (Temp, Power, Signal dBm, SIM, Modem, Storage Health, NVR)
+    # Evidence badges scoped per module
     badges: List[Dict[str, str]] = []
-    if temp_c is not None:
-        tv = round(float(temp_c), 1)
-        tone = "critical" if tv >= 85.0 else ("warning" if tv >= 75.0 else "ok")
-        badges.append({"label": f"Temp {tv}°C", "tone": tone})
-    if is_mains is False or pwr_st == "Discharging":
-        badges.append({"label": f"On Battery ({batt_pct}%)" if batt_pct is not None else "On Battery", "tone": "critical"})
-    elif pwr_st == "Voltage Drop" or uv_now is True:
-        badges.append({"label": "Voltage Drop", "tone": "warning"})
-    elif pwr_st in ("Normal", "Charging", "Full"):
-        badges.append({"label": f"Power: {pwr_st}", "tone": "ok"})
+    if scope not in ("cellular", "dvr"):
+        if temp_c is not None:
+            tv = round(float(temp_c), 1)
+            tone = "critical" if tv >= 85.0 else ("warning" if tv >= 75.0 else "ok")
+            badges.append({"label": f"Temp {tv}°C", "tone": tone})
+        if is_mains is False or pwr_st == "Discharging":
+            badges.append({"label": f"On Battery ({batt_pct}%)" if batt_pct is not None else "On Battery", "tone": "critical"})
+        elif pwr_st == "Voltage Drop" or uv_now is True:
+            badges.append({"label": "Voltage Drop", "tone": "warning"})
+        elif pwr_st in ("Normal", "Charging", "Full"):
+            badges.append({"label": f"Power: {pwr_st}", "tone": "ok"})
 
-    # Signal, Modem, SIM badges (only for cross-module or cellular scope, not System Health)
-    if scope != "system":
+    # Signal, Modem, SIM badges (only for cross-module or cellular scope)
+    if scope not in ("system", "dvr"):
         rsrp_val: Optional[float] = None
-        if isinstance(sig_obj.get("rsrp_dbm"), (int, float)):
-            rsrp_val = float(sig_obj["rsrp_dbm"])
-        elif isinstance(sig_obj.get("rssi_dbm"), (int, float)):
-            rsrp_val = float(sig_obj["rssi_dbm"])
-        elif csq is not None and 0 <= int(csq) <= 31:
-            rsrp_val = float(-113 + 2 * int(csq))
+        if modem_ok is not False and sim_ok is not False:
+            if isinstance(sig_obj.get("rsrp_dbm"), (int, float)):
+                rsrp_val = float(sig_obj["rsrp_dbm"])
+            elif isinstance(sig_obj.get("rssi_dbm"), (int, float)):
+                rsrp_val = float(sig_obj["rssi_dbm"])
+            elif csq is not None and 1 <= int(csq) <= 31:
+                rsrp_val = float(-113 + 2 * int(csq))
         if rsrp_val is not None and -140 <= rsrp_val <= -30:
             ri = int(round(rsrp_val))
             if ri >= -85:
@@ -265,24 +298,31 @@ def build_factual_condition(
             else:
                 q_lbl, q_tone = "Poor", "critical"
             badges.append({"label": f"Signal {ri} dBm ({q_lbl})", "tone": q_tone})
-        elif csq is not None and int(csq) == 99:
+        elif modem_ok is False or sim_ok is False or (csq is not None and int(csq) in (0, 99)):
             badges.append({"label": "No Signal", "tone": "critical"})
 
         if modem_ok is False:
             badges.append({"label": "Modem Disconnected", "tone": "critical"})
+        elif scope == "cellular" and modem_ok is True:
+            badges.append({"label": "Modem OK", "tone": "ok"})
         if sim_ok is True:
             badges.append({"label": "SIM Active", "tone": "ok"})
         elif sim_ok is False:
             badges.append({"label": "SIM Not Ready", "tone": "critical"})
 
-    if str(table_item.get("sd_health") or "Good") in ("Warning", "Critical"):
+    if scope not in ("cellular", "dvr") and str(table_item.get("sd_health") or "Good") in ("Warning", "Critical"):
         fl = table_item.get("sd_health_percent")
         fl_txt = f" {round(float(fl))}%" if isinstance(fl, (int, float)) else ""
         badges.append({
             "label": f"Storage Health{fl_txt}",
             "tone": "critical" if table_item.get("sd_health") == "Critical" else "warning",
         })
-    if scope != "system" and nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
+    if scope == "dvr":
+        if nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
+            badges.append({"label": "DVR Disconnected", "tone": "critical"})
+        elif nvr_status:
+            badges.append({"label": "DVR Connected", "tone": "ok"})
+    elif scope not in ("system", "cellular") and nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
         badges.append({"label": f"DVR {nvr_status}", "tone": "critical"})
 
     # Full up to 20 lines of recent_system_logs directly from the SmartBox
@@ -410,7 +450,7 @@ class SystemHealthService:
                 badge = f"{pct}% Discharging"
                 charging_state = "Discharging"
                 source = "BATT"
-                explanation = f"AC mains power failure. Gateway is operating autonomously on internal backup battery ({pct}% remaining)."
+                explanation = f"AC mains power failure. Device is operating autonomously on internal backup battery ({pct}% remaining)."
             elif is_charging:
                 status = "Charging"
                 badge = f"{pct}% Charging"
@@ -611,7 +651,7 @@ class SystemHealthService:
         ip_addr = (
             sim_ip if (sim_ip and str(sim_ip).strip().lower() not in ["n/a", "none", ""])
             else (tailscale_ip if (tailscale_ip and str(tailscale_ip).strip().lower() not in ["n/a", "none", ""])
-            else (lan_ip if lan_ip else f"10.10.{len(self._live_gateways) + 1}.50"))
+            else (lan_ip if lan_ip else "-"))
         )
 
         # Auto-sync Inticomp VPN IP (interfaces.ppp10 -> devices.vpn_ip) throttled by in-memory cache
@@ -1264,6 +1304,26 @@ class SystemHealthService:
                 return 2
             return sorted(items, key=status_rank, reverse=is_desc)
 
+        if key in ("condition", "condition_label"):
+            sev_order = {"critical": 0, "warning": 1, "neutral": 2, "ok": 3}
+
+            def condition_rank(g: Dict[str, Any]) -> tuple:
+                g_live = self._live_gateways.get(g.get("id"), {})
+                is_off = str(g.get("status", "")).lower() == "offline"
+                cond = build_factual_condition(
+                    table_item=g,
+                    raw_payload=g_live.get("raw_payload"),
+                    dev_id=g.get("id", ""),
+                    is_offline=is_off,
+                    last_seen_epoch=g_live.get("last_seen_epoch"),
+                    scope="system",
+                )
+                sev = sev_order.get(cond.get("condition_severity", "neutral"), 2)
+                lbl = str(cond.get("condition_label", "")).lower()
+                return (sev, lbl)
+
+            return sorted(items, key=condition_rank, reverse=is_desc)
+
         return items
 
     def get_gateways_paged(
@@ -1441,9 +1501,9 @@ class SystemHealthService:
         t = str(text)
 
         # Power & undervoltage
-        t = re.sub(r'Suhu\s+CPU\s+gateway\s+mencapai\s*([0-9\.]+°?C)\s*\(Batas\s+normal\s*<\s*([0-9\.]+°?C)\)\.?', r'Gateway CPU temperature reached \1 (Normal limit < \2).', t, flags=re.IGNORECASE)
-        t = re.sub(r'Suhu\s+CPU\s+gateway\s+mencapai\s*([0-9\.]+°?C)', r'Gateway CPU temperature reached \1', t, flags=re.IGNORECASE)
-        t = re.sub(r'Terdeteksi\s+tegangan\s+listrik\s+drop\s*\((.*?)\)\s+pada\s+adaptor\s+gateway!?', r'Detected power voltage drop (\1) on gateway adapter!', t, flags=re.IGNORECASE)
+        t = re.sub(r'Suhu\s+CPU\s+gateway\s+mencapai\s*([0-9\.]+°?C)\s*\(Batas\s+normal\s*<\s*([0-9\.]+°?C)\)\.?', r'Device CPU temperature reached \1 (Normal limit < \2).', t, flags=re.IGNORECASE)
+        t = re.sub(r'Suhu\s+CPU\s+gateway\s+mencapai\s*([0-9\.]+°?C)', r'Device CPU temperature reached \1', t, flags=re.IGNORECASE)
+        t = re.sub(r'Terdeteksi\s+tegangan\s+listrik\s+drop\s*\((.*?)\)\s+pada\s+adaptor\s+gateway!?', r'Detected power voltage drop (\1) on device adapter!', t, flags=re.IGNORECASE)
         t = re.sub(r'Catu\s+daya\s+adaptor\s+drop\s+di\s+bawah\s+([0-9\.]+V)', r'Adapter power supply dropped below \1', t, flags=re.IGNORECASE)
         t = re.sub(r'Adaptor\s+Listrik\s+Drop\s*/\s*Goyang', 'Power Adapter Voltage Dropped / Unstable', t, flags=re.IGNORECASE)
         t = re.sub(r'Adaptor\s+Listrik', 'Power Adapter', t, flags=re.IGNORECASE)
@@ -1909,6 +1969,12 @@ class SystemHealthService:
                     continue
 
                 raw_title = ev.get("title") or ev.get("description") or "System Health Incident Alert"
+                tl_low = raw_title.lower()
+                if any(k in tl_low for k in ["cellular", "modem usb", "sim card", "sim not detected", "nvr", "dvr", "kamera", "camera", "rekaman"]):
+                    continue
+                ev_title = self._translate_log_to_en(raw_title)
+                ev_title = re.sub(r"\bGateway\b", "Device", ev_title)
+                ev_title = re.sub(r"\bgateway\b", "device", ev_title)
                 ev_epoch = ev.get("epoch")
                 if not ev_epoch:
                     raw_dt = ev.get("_raw_dt")
@@ -1923,7 +1989,7 @@ class SystemHealthService:
 
                 real_events.append({
                     "id": f"trouble-{idx}",
-                    "title": self._translate_log_to_en(raw_title),
+                    "title": ev_title,
                     "time": ev_time,
                     "status": "error" if ev.get("status") == "Active" else "warning",
                     "duration": ev.get("duration", "-"),
@@ -1933,96 +1999,14 @@ class SystemHealthService:
         except Exception as e:
             logger.debug(f"Could not extract trouble events for {dev_id}: {e}")
 
-        # 1b. Active hardware alerts from MQTT payload (undervoltage, partition space, degraded flash)
-        active_alerts = (raw_payload or {}).get("active_alerts", {}).get("all", [])
-        for a_idx, alert in enumerate(active_alerts, 1):
-            cat = str(alert.get("category", "")).lower()
-            # For System Health: skip NVR/DVR cameras and cellular alerts
-            if cat in ["nvr", "dvr", "camera", "cctv", "cellular", "modem"]:
-                continue
-            msg = alert.get("message") or alert.get("terminal_note") or alert.get("component")
-            if msg:
-                trans_msg = self._translate_log_to_en(msg)
-                sev = str(alert.get("severity", "WARNING")).upper()
-                real_events.append({
-                    "id": f"active-alert-{a_idx}",
-                    "title": trans_msg,
-                    "time": payload_wib_str,
-                    "status": "error" if sev in ["CRITICAL", "HIGH"] else "warning",
-                    "category": alert.get("category_label") or alert.get("category") or "SYSTEM",
-                    "epoch": payload_epoch,
-                })
-
-        # 2. Parse recent_system_logs from MQTT telemetry stream for today only
-        logs = (raw_payload or {}).get("recent_system_logs", [])
-        for idx, line in enumerate(reversed(logs), 1):
-            ts_m = re.match(r"\[(\d{4}-\d{2}-\d{2})\s+([\d:]+)\]", line)
-            if ts_m:
-                d_part, t_part = ts_m.group(1), ts_m.group(2)
-                # Only include logs from today
-                if d_part != today_iso:
-                    continue
-                try:
-                    log_dt = datetime.strptime(f"{d_part} {t_part}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB)
-                except ValueError:
-                    log_dt = datetime.strptime(f"{d_part} {t_part}", "%Y-%m-%d %H:%M").replace(tzinfo=WIB)
-                log_epoch = log_dt.timestamp()
-                ts = f"{d_part} {t_part}" if len(t_part) == 8 else f"{d_part} {t_part}:00"
-            else:
-                ts_any = re.match(r"\[([\d:]+)\]", line)
-                if ts_any:
-                    t_str = ts_any.group(1)
-                    try:
-                        t_obj = datetime.strptime(t_str, "%H:%M:%S").time()
-                    except ValueError:
-                        t_obj = datetime.strptime(t_str, "%H:%M").time()
-                    log_dt = datetime.combine(now_wib.date(), t_obj).replace(tzinfo=WIB)
-                    log_epoch = log_dt.timestamp()
-                    ts = log_dt.strftime("%Y-%m-%d %H:%M:%S")
-                else:
-                    log_epoch = payload_epoch
-                    ts = payload_wib_str
-
-            # Only include real alert / warning / error lines from recent_system_logs
-            # (Skip routine [MQTT OK] telemetry heartbeats — those belong in Hardware Status & System Logs)
-            line_lower = line.lower()
-            if "[mqtt ok]" in line_lower:
-                continue
-
-            is_alert_line = (
-                "[warn" in line_lower
-                or "[err" in line_lower
-                or "[crit" in line_lower
-                or "[alert" in line_lower
-                or any(k in line_lower for k in ["reboot", "throttling", "oom", "panic", "undervoltage", "voltage drop", "tegangan"])
-            )
-            if is_alert_line:
-                # Skip camera/NVR/modem alerts from System Health
-                if any(c in line_lower for c in ["kamera", "camera", "nvr", "dvr", "harddisk", "cctv", "modem", "sim:", "seluler", "cellular"]):
-                    continue
-                clean_text = re.sub(r"^\[.*?\]\s*(\[.*?\]\s*)*", "", line).strip()
-                if not clean_text:
-                    continue
-                trans_text = self._translate_log_to_en(clean_text)
-                real_events.append({
-                    "id": f"log-alert-{idx}",
-                    "title": trans_text,
-                    "time": ts,
-                    "status": "error" if ("[err" in line_lower or "[crit" in line_lower or "panic" in line_lower or "oom" in line_lower) else "warning",
-                    "epoch": log_epoch,
-                })
-
-            if len(real_events) >= 30:
-                break
-
-        # Deduplicate events by normalized title to prevent identical alerts from appearing twice
-        seen_titles = set()
+        # 1 Pintu: Events strictly sourced from sla_calculator_service (raw terminal logs belong in System Logs tab)
+        seen_events = set()
         deduped_events = []
         for ev in real_events:
-            norm_key = re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower())
-            if norm_key in seen_titles:
+            norm_key = (re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower()), str(ev.get("time", ""))[:16])
+            if norm_key in seen_events:
                 continue
-            seen_titles.add(norm_key)
+            seen_events.add(norm_key)
             deduped_events.append(ev)
         real_events = deduped_events
 
@@ -2116,9 +2100,10 @@ class SystemHealthService:
         for ev in real_events:
             t_low = ev.get("title", "").lower()
             c_low = str(ev.get("category", "")).lower()
-            if any(k in t_low for k in ["kamera", "camera", "nvr", "dvr", "cctv", "recording", "merekam", "modem", "cellular", "seluler", "sim:", "signal", "rsrp", "csq"]):
+            is_hw_watchdog = "watchdog" in t_low or "arduino relay" in t_low
+            if not is_hw_watchdog and any(k in t_low for k in ["kamera", "camera", "nvr", "dvr", "cctv", "recording", "merekam", "modem", "cellular", "seluler", "sim:", "signal", "rsrp", "csq"]):
                 continue
-            if any(k in c_low for k in ["camera", "kamera", "nvr", "dvr", "cctv", "recording", "cellular", "modem"]):
+            if not is_hw_watchdog and any(k in c_low for k in ["camera", "kamera", "nvr", "dvr", "cctv", "recording", "cellular", "modem"]):
                 continue
             clean_events.append(ev)
         real_events = clean_events

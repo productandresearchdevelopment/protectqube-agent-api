@@ -116,6 +116,10 @@ class OverviewService:
         brand_counter: Counter = Counter()
 
         active_incidents: List[Dict[str, Any]] = []
+        offline_by_cause = {"system": 0, "cellular": 0, "unknown": 0}
+        from app.services.system_health_service import build_factual_condition
+        _SYS_OFF_LABELS = {"Power / Voltage Drop", "High Temperature", "Agent Down (Host Alive)"}
+        _CEL_OFF_LABELS = {"SIM Not Detected", "Modem USB Disconnected", "Cellular Data / Internet Lost", "Weak / Lost Signal"}
 
         for dev_id in all_ids:
             sh_entry = sh_map.get(dev_id, {})
@@ -356,6 +360,20 @@ class OverviewService:
             # --- Active Incidents Detection (Online/Offline & Connection State Only) ---
             if is_offline:
                 offline_count += 1
+                raw_off = sh_entry.get("raw_payload") or sh_entry.get("raw") or cel_entry.get("raw") or dvr_entry.get("raw_payload") or {}
+                off_cond = build_factual_condition(
+                    table_item=sh_item or cel_item or dvr_item,
+                    raw_payload=raw_off,
+                    dev_id=dev_id,
+                    is_offline=True,
+                    last_seen_epoch=last_seen,
+                    scope="all",
+                )
+                off_lbl = off_cond.get("condition_label", "")
+                if off_lbl in _CEL_OFF_LABELS:
+                    offline_by_cause["cellular"] += 1
+                else:
+                    offline_by_cause["system"] += 1
                 down_dur = _format_duration_short(max(60.0, now_ts - last_seen))
                 active_incidents.append({
                     "id": f"inc-offline-{dev_id}",
@@ -633,6 +651,7 @@ class OverviewService:
                 "online_percent": online_pct,
                 "warning_percent": warning_pct,
                 "offline_percent": offline_pct,
+                "offline_by_cause": offline_by_cause,
                 "smartbox_hitam": {
                     "total": hitam_total,
                     "online": hitam_online,
@@ -787,9 +806,26 @@ class OverviewService:
             is_offline = str(raw_status).lower() == "offline"
 
             # Filter strictly matching Overview's exact category counts
-            if cat == "offline":
+            if cat in ("offline", "offline_system", "offline_cellular"):
                 if not is_offline:
                     continue
+                if cat in ("offline_system", "offline_cellular"):
+                    from app.services.system_health_service import build_factual_condition as _bfc
+                    _raw_c = sh_entry.get("raw_payload") or sh_entry.get("raw") or cel_entry.get("raw") or dvr_entry.get("raw_payload") or {}
+                    _lseen = sh_entry.get("last_seen_epoch") or cel_entry.get("last_seen_epoch") or dvr_entry.get("last_seen_epoch")
+                    _c_lbl = _bfc(
+                        table_item=sh_item or cel_item or dvr_item,
+                        raw_payload=_raw_c,
+                        dev_id=dev_id,
+                        is_offline=True,
+                        last_seen_epoch=_lseen,
+                        scope="all",
+                    ).get("condition_label", "")
+                    _cel_labels = ("SIM Not Detected", "Modem USB Disconnected", "Cellular Data / Internet Lost", "Weak / Lost Signal")
+                    if cat == "offline_cellular" and _c_lbl not in _cel_labels:
+                        continue
+                    if cat == "offline_system" and _c_lbl in _cel_labels:
+                        continue
             else:
                 if is_offline:
                     continue
@@ -915,6 +951,10 @@ class OverviewService:
                         else "Last recorded CPU temperature exceeded safe threshold"
                     )
                     cause_severity = "critical"
+                elif raw_cat == "watchdog_relay" or "watchdog" in raw_reason.lower():
+                    reason = "Watchdog Reboot"
+                    reason_desc = "Hardware watchdog relay triggered a gateway reboot in the last payload"
+                    cause_severity = "warning"
                 elif raw_cat == "sim_error" or "sim" in raw_reason.lower():
                     reason = "SIM Not Detected"
                     reason_desc = "Last payload reported SIM missing or unreadable"
@@ -930,10 +970,6 @@ class OverviewService:
                 elif raw_cat == "signal_loss" or "sinyal" in raw_reason.lower():
                     reason = "Weak / Lost Signal"
                     reason_desc = "Last payload reported weak or lost cellular RF signal"
-                    cause_severity = "warning"
-                elif raw_cat == "watchdog_relay" or "watchdog" in raw_reason.lower() or "surge" in raw_reason.lower():
-                    reason = "Watchdog / NVR Alert"
-                    reason_desc = "Last payload recorded a watchdog or NVR disconnect event"
                     cause_severity = "warning"
                 else:
                     reason = "Last Telemetry Normal"

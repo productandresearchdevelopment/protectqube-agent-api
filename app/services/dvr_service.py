@@ -9,6 +9,63 @@ from app.services.aiops_diagnostics_service import aiops_diagnostics_service
 logger = logging.getLogger("dvr-service")
 
 
+def evaluate_dvr_health(d_item: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Single Source of Truth for online SmartBox DVR & Camera Recording health.
+    Returns mutually exclusive category:
+      - not_installed: DVR not installed on this site
+      - dvr_issue: DVR disconnected, not recording, or >= 1 camera offline/no-video
+      - recording_active: DVR connected, recording active, all cameras online
+    """
+    if d_item.get("has_dvr") is False or d_item.get("cpu_dvr") == "Not Installed":
+        return {
+            "category": "not_installed",
+            "is_issue": False,
+            "severity": "neutral",
+            "cause_label": "Not Installed",
+            "summary": "No DVR / NVR unit installed at this site",
+        }
+
+    dvr_ok = d_item.get("cpu_dvr") == "Connected"
+    rec_st = str(d_item.get("recording_status") or "")
+    is_rec = dvr_ok and ("0/" not in rec_st) and ("Recording" in rec_st) and ("Not Recording" not in rec_st)
+    cam_on = int(d_item.get("kamera_online") or 0) if isinstance(d_item.get("kamera_online"), (int, float)) else 0
+    cam_tot = int(d_item.get("total_kamera") or 0) if isinstance(d_item.get("total_kamera"), (int, float)) else 0
+    cam_off = max(0, cam_tot - cam_on) if cam_tot > 0 else 0
+
+    if not dvr_ok:
+        return {
+            "category": "dvr_issue",
+            "is_issue": True,
+            "severity": "critical",
+            "cause_label": "DVR Disconnected",
+            "summary": f"Gateway cannot reach {d_item.get('dvr_model') or 'NVR'} ({d_item.get('ip_address') or '-'}) via LAN",
+        }
+    if not is_rec:
+        return {
+            "category": "dvr_issue",
+            "is_issue": True,
+            "severity": "critical",
+            "cause_label": "Not Recording",
+            "summary": f"DVR connected, but recording is stopped ({rec_st or '0/0'})",
+        }
+    if cam_off > 0:
+        return {
+            "category": "dvr_issue",
+            "is_issue": True,
+            "severity": "warning",
+            "cause_label": f"{cam_off} Camera Offline",
+            "summary": f"{cam_on}/{cam_tot} cameras online ({cam_off} offline / no video) • {rec_st}",
+        }
+    return {
+        "category": "recording_active",
+        "is_issue": False,
+        "severity": "ok",
+        "cause_label": "Recording Active",
+        "summary": f"DVR connected • {cam_on}/{cam_tot} cameras online • {rec_st}",
+    }
+
+
 class DVRService:
     """
     Service layer for DVR & Recording Monitoring:
@@ -667,27 +724,29 @@ class DVRService:
                 "storage_critical_tb": 0,
             }
 
-        online_count = sum(
-            1 for g in gateways
-            if g.get("status") == "Online" or g.get("table_item", {}).get("status") == "Online"
-        )
-        offline_count = sum(
-            1 for g in gateways
-            if g.get("status") == "Offline" or g.get("table_item", {}).get("status") == "Offline"
-        )
+        online_count = 0
+        offline_count = 0
+        rec_count = 0
+        issue_count = 0
+        not_installed_count = 0
+
+        for g in gateways:
+            ti = g.get("table_item", {})
+            is_off = g.get("status") == "Offline" or ti.get("status") == "Offline"
+            if is_off:
+                offline_count += 1
+            else:
+                online_count += 1
+                ev = evaluate_dvr_health(ti)
+                if ev["category"] == "recording_active":
+                    rec_count += 1
+                elif ev["category"] == "dvr_issue":
+                    issue_count += 1
+                else:
+                    not_installed_count += 1
+
         online_percent = round((online_count / total_gw) * 100.0, 1) if total_gw else 0.0
         offline_percent = round((offline_count / total_gw) * 100.0, 1) if total_gw else 0.0
-
-        rec_count = sum(
-            1 for g in gateways
-            if g.get("is_connected", False)
-            and "0/" not in str(g.get("table_item", {}).get("recording_status", "0/"))
-        )
-        issue_count = sum(
-            1 for g in gateways
-            if g.get("is_connected", False)
-            and "0/" in str(g.get("table_item", {}).get("recording_status", "0/"))
-        )
 
         total_cams = sum(
             g.get("table_item", {}).get("total_kamera", 0) for g in gateways
@@ -934,6 +993,34 @@ class DVRService:
                 return 0
             return sorted(items, key=dvr_health_rank, reverse=is_desc)
 
+        if key in ("condition", "condition_label"):
+            from app.services.system_health_service import system_health_service, build_factual_condition
+            sev_order = {"critical": 0, "warning": 1, "neutral": 2, "ok": 3}
+
+            def condition_rank(g: Dict[str, Any]) -> tuple:
+                dev_id = g.get("id", "")
+                g_live = self._live_gateways.get(dev_id, {})
+                is_off = str(g.get("status", "")).lower() == "offline"
+                if is_off:
+                    sh_live = system_health_service._live_gateways.get(dev_id, {})
+                    cond = build_factual_condition(
+                        table_item=sh_live.get("table_item", g),
+                        raw_payload=g_live.get("raw_payload"),
+                        dev_id=dev_id,
+                        is_offline=True,
+                        last_seen_epoch=g_live.get("last_seen_epoch"),
+                        scope="dvr",
+                    )
+                    sev = sev_order.get(cond.get("condition_severity", "neutral"), 2)
+                    lbl = str(cond.get("condition_label", "")).lower()
+                else:
+                    ev = evaluate_dvr_health(g)
+                    sev = sev_order.get(ev.get("severity", "ok"), 3)
+                    lbl = str(ev.get("cause_label", "")).lower()
+                return (sev, lbl)
+
+            return sorted(items, key=condition_rank, reverse=is_desc)
+
         return items
 
     def get_gateways(
@@ -1007,12 +1094,12 @@ class DVRService:
             elif s in ["recording", "normal", "recording normal", "full recording", "active recording", "good"]:
                 filtered = [
                     g for g in filtered
-                    if g.get("status") == "Online" and g.get("cpu_dvr") == "Connected" and "0/" not in str(g.get("recording_status", ""))
+                    if g.get("status") == "Online" and evaluate_dvr_health(g)["category"] == "recording_active"
                 ]
-            elif s in ["issue", "warning", "partial", "partial recording"]:
+            elif s in ["dvr_issue", "dvr issue", "issue", "warning", "partial", "partial recording"]:
                 filtered = [
                     g for g in filtered
-                    if g.get("status") == "Online" and g.get("cpu_dvr") == "Connected" and "0/" in str(g.get("recording_status", ""))
+                    if g.get("status") == "Online" and evaluate_dvr_health(g)["category"] == "dvr_issue"
                 ]
             elif s in ["critical", "not connected", "no response"]:
                 filtered = [
@@ -1031,7 +1118,34 @@ class DVRService:
         start_idx = (page - 1) * page_size
         end_idx = min(start_idx + page_size, total_items)
 
-        items_slice = filtered[start_idx:end_idx]
+        from app.services.system_health_service import system_health_service, build_factual_condition
+        items_slice = []
+        for row_item in filtered[start_idx:end_idx]:
+            entry = dict(row_item)
+            dev_id = entry.get("id")
+            g_live = self._live_gateways.get(dev_id, {})
+            sh_live = system_health_service._live_gateways.get(dev_id, {})
+            is_off = str(entry.get("status", "")).lower() == "offline"
+            if is_off:
+                cond = build_factual_condition(
+                    table_item=sh_live.get("table_item", entry),
+                    raw_payload=g_live.get("raw_payload"),
+                    dev_id=dev_id,
+                    is_offline=True,
+                    last_seen_epoch=g_live.get("last_seen_epoch"),
+                    scope="dvr",
+                )
+                entry["condition_label"] = cond["condition_label"]
+                entry["condition_desc"] = cond["condition_desc"]
+                entry["condition_severity"] = cond["condition_severity"]
+                entry["offline_duration"] = cond["offline_duration"]
+            else:
+                ev = evaluate_dvr_health(entry)
+                entry["condition_label"] = ev["cause_label"]
+                entry["condition_desc"] = ev["summary"]
+                entry["condition_severity"] = ev["severity"]
+                entry["offline_duration"] = None
+            items_slice.append(entry)
 
         return {
             "items": items_slice,
@@ -1483,6 +1597,8 @@ class DVRService:
                 metric = (ev.get("metric") or "").lower()
                 cat = (ev.get("category") or "").lower()
                 desc = (ev.get("description") or ev.get("title") or "").lower()
+                if "offline" in desc or "telemetry disconnected" in desc:
+                    continue
                 if (
                     "dvr" in metric
                     or "nvr" in metric
@@ -1492,6 +1608,9 @@ class DVRService:
                     or "nvr" in cat
                 ):
                     raw_title = ev.get("title") or ev.get("description") or "NVR System Incident Alert"
+                    ev_title = self._translate_log_to_en(raw_title)
+                    ev_title = re.sub(r"\bGateway\b", "Device", ev_title)
+                    ev_title = re.sub(r"\bgateway\b", "device", ev_title)
                     ev_epoch = ev.get("epoch")
                     if not ev_epoch:
                         raw_dt = ev.get("_raw_dt")
@@ -1506,7 +1625,7 @@ class DVRService:
 
                     real_events.append({
                         "id": f"trouble-{idx}",
-                        "title": self._translate_log_to_en(raw_title),
+                        "title": ev_title,
                         "time": ev_time,
                         "status": "error" if ev.get("status") == "Active" else "warning",
                         "duration": ev.get("duration", "-"),
@@ -1515,124 +1634,19 @@ class DVRService:
         except Exception as e:
             logger.debug(f"Could not extract trouble events for {dev_id}: {e}")
 
-        # B. Parse recent_system_logs from MQTT telemetry stream for today only
-        logs = (raw_payload or {}).get("recent_system_logs", [])
-        for idx, line in enumerate(reversed(logs), 1):
-            ts_m = re.match(r"\[(\d{4}-\d{2}-\d{2})\s+([\d:]+)\]", line)
-            if ts_m:
-                d_part, t_part = ts_m.group(1), ts_m.group(2)
-                # Only include logs from today
-                if d_part != today_iso:
-                    continue
-                try:
-                    log_dt = datetime.strptime(f"{d_part} {t_part}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB)
-                except ValueError:
-                    log_dt = datetime.strptime(f"{d_part} {t_part}", "%Y-%m-%d %H:%M").replace(tzinfo=WIB)
-                log_epoch = log_dt.timestamp()
-                ts = f"{d_part} {t_part}" if len(t_part) == 8 else f"{d_part} {t_part}:00"
-            else:
-                ts_any = re.match(r"\[([\d:]+)\]", line)
-                if ts_any:
-                    t_str = ts_any.group(1)
-                    try:
-                        t_obj = datetime.strptime(t_str, "%H:%M:%S").time()
-                    except ValueError:
-                        t_obj = datetime.strptime(t_str, "%H:%M").time()
-                    log_dt = datetime.combine(now_wib.date(), t_obj).replace(tzinfo=WIB)
-                    log_epoch = log_dt.timestamp()
-                    ts = log_dt.strftime("%Y-%m-%d %H:%M:%S")
-                else:
-                    log_epoch = payload_epoch
-                    ts = payload_wib_str
-
-            if "[NVR-CPU:" in line:
-                nvr_cpu = re.search(r"\[NVR-CPU:\s*([^\]]+)\]", line)
-                rec_m = re.search(r"NVR RECORDING:\s*\((.*?)\)", line)
-                if nvr_cpu:
-                    st = nvr_cpu.group(1).strip()
-                    real_events.append({
-                        "id": f"log-cpu-{idx}",
-                        "title": f"CPU - NVR Connection: {st} (ISAPI/SDK link)",
-                        "time": ts,
-                        "status": "success" if st == "OK" else "error",
-                        "epoch": log_epoch,
-                    })
-                if rec_m:
-                    rec_st = rec_m.group(1).strip()
-                    is_warn = "NOT_RECORD" in rec_st
-                    real_events.append({
-                        "id": f"log-rec-{idx}",
-                        "title": f"Camera Recording Status: {rec_st}",
-                        "time": ts,
-                        "status": "warning" if is_warn else "success",
-                        "epoch": log_epoch,
-                    })
-            elif any(k in line.lower() for k in ["kamera", "camera", "nvr", "dvr", "cctv", "harddisk nvr", "hdd1", "rekaman"]):
-                if any(bad in line.lower() for bad in ["flash:", "disk /", "ram:", "modem-cpu", "sim:", "power:", "cpu:", "flash storage", "/dev/root", "/dev/mmcblk"]):
-                    continue
-                clean_text = re.sub(r"^\[.*?\]\s*(\[.*?\]\s*)*", "", line).strip()
-                real_events.append({
-                    "id": f"log-alert-{idx}",
-                    "title": self._translate_log_to_en(clean_text),
-                    "time": ts,
-                    "status": "warning" if "[WARN" in line else "error" if "[ERR" in line else "info",
-                    "epoch": log_epoch,
-                })
-
-            if len(real_events) >= 30:
-                break
-
-        # Fallback if no logs available: provide authentic device status snapshot
-        if not real_events:
-            c_status = detail.get("cpu_dvr", {}).get("status", "No Response")
-            nvr_ip = detail.get("nvr_endpoint", "172.16.57.106:80")
-            real_events.append({
-                "id": "evt-live-nvr",
-                "title": f"NVR Surveillance Connectivity ({nvr_ip}): {c_status}",
-                "time": payload_wib_str,
-                "status": "success" if c_status in ["Healthy", "Connected", "Running", "OK"] else "warning",
-                "epoch": payload_epoch,
-            })
-
-        # Deduplicate events by normalized title to prevent duplicate entries
-        seen_titles = set()
+        # 1 Pintu: Events strictly sourced from sla_calculator_service (raw terminal logs belong in System Logs tab)
+        seen_events = set()
         deduped_events = []
         for ev in real_events:
-            norm_key = re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower())
-            if norm_key in seen_titles:
+            norm_key = (re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower()), str(ev.get("time", ""))[:16])
+            if norm_key in seen_events:
                 continue
-            seen_titles.add(norm_key)
+            seen_events.add(norm_key)
             deduped_events.append(ev)
         real_events = deduped_events
 
         # STRICTLY SORT DESCENDING: Newest/latest on top
         real_events.sort(key=lambda x: x.get("epoch", 0.0), reverse=True)
-
-        # Fallback if no logs available: provide authentic device status snapshot
-        if not real_events:
-            c_status = detail.get("cpu_dvr", {}).get("status", "No Response")
-            r_status = detail.get("recording_storage", {}).get("status", "Not Recording")
-            h_status = detail.get("dvr_health", {}).get("status", "Warning")
-            curr_time = detail.get("last_update", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-            real_events.append({
-                "id": "evt-live-cpu",
-                "title": f"CPU - NVR Communication: {c_status}",
-                "time": curr_time,
-                "status": "success" if c_status == "Connected" else "error",
-            })
-            real_events.append({
-                "id": "evt-live-rec",
-                "title": f"Continuous Video Recording: {r_status}",
-                "time": curr_time,
-                "status": "success" if r_status == "Normal" else "warning",
-            })
-            real_events.append({
-                "id": "evt-live-health",
-                "title": f"Overall NVR Health: {h_status}",
-                "time": curr_time,
-                "status": "success" if h_status == "Good" else "warning",
-            })
 
         detail["events"] = real_events
 
@@ -1655,7 +1669,7 @@ class DVRService:
 
             detail["cpu_dvr"] = {
                 "status": "Not Connected",
-                "message": f"Gateway Offline (> 1 Hour). NVR telemetry link lost since {payload_wib_str} ({dur_str} ago).",
+                "message": f"Device Offline (> 15m). NVR telemetry link lost since {payload_wib_str} ({dur_str} ago).",
                 "port": detail.get("cpu_dvr", {}).get("port") or "80 (ISAPI)",
                 "response_time": "Timeout",
                 "packet_loss": "100%",
@@ -1709,30 +1723,13 @@ class DVRService:
             dev_id=dev_id,
             is_offline=(not is_online_now),
             last_seen_epoch=g_live.get("last_seen_epoch"),
+            scope="dvr",
         )
         if is_online_now:
-            dvr_ok = d_item.get("cpu_dvr") == "Connected"
-            rec_st = str(d_item.get("recording_status", ""))
-            is_rec = dvr_ok and ("0/" not in rec_st) and ("Recording" in rec_st)
-            cam_on = int(d_item.get("kamera_online") or 0)
-            cam_tot = int(d_item.get("total_kamera") or 0)
-            cam_off = int(d_item.get("kamera_offline") or 0) + int(d_item.get("kamera_no_video") or 0)
-            if not dvr_ok:
-                cond["condition_label"] = "DVR / NVR Disconnected"
-                cond["condition_desc"] = f"Gateway cannot reach {d_item.get('dvr_model') or 'NVR'} ({d_item.get('ip_address') or '-'}) via LAN"
-                cond["condition_severity"] = "critical"
-            elif not is_rec:
-                cond["condition_label"] = "DVR Not Recording"
-                cond["condition_desc"] = f"Recording status: {rec_st or '0/0'} • Cameras Online: {cam_on}/{cam_tot}"
-                cond["condition_severity"] = "warning"
-            elif cam_off > 0:
-                cond["condition_label"] = "Camera Offline / No Video"
-                cond["condition_desc"] = f"{cam_on}/{cam_tot} cameras online ({cam_off} offline / no video) • {rec_st}"
-                cond["condition_severity"] = "warning"
-            else:
-                cond["condition_label"] = "Recording Active"
-                cond["condition_desc"] = f"DVR connected • {cam_on}/{cam_tot} cameras online • {rec_st}"
-                cond["condition_severity"] = "ok"
+            d_eval = evaluate_dvr_health(d_item)
+            cond["condition_label"] = d_eval["cause_label"]
+            cond["condition_desc"] = d_eval["summary"]
+            cond["condition_severity"] = d_eval["severity"]
 
         detail["condition_label"] = cond["condition_label"]
         detail["condition_desc"] = cond["condition_desc"]
@@ -1741,6 +1738,14 @@ class DVRService:
         detail["last_seen_wib"] = cond["last_seen_wib"]
         detail["evidence_badges"] = cond["evidence_badges"]
         detail["recent_logs"] = cond["recent_logs"]
+
+        raw_sys = (raw_payload or {}).get("gateway_system") or {}
+        raw_ifaces = (raw_sys.get("network_gateway") or {}).get("interfaces") or {}
+        ppp10_ip = raw_ifaces.get("ppp10")
+        if ppp10_ip and str(ppp10_ip).strip() not in ("", "-", "N/A"):
+            detail["vpn_ip"] = str(ppp10_ip).strip()
+        elif not detail.get("vpn_ip"):
+            detail["vpn_ip"] = None
 
         return detail
 

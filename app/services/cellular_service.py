@@ -10,6 +10,105 @@ from app.services.aiops_diagnostics_service import aiops_diagnostics_service
 logger = logging.getLogger("cellular-service")
 
 
+def evaluate_cellular_health(
+    cel_item: Dict[str, Any],
+    raw_payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Single Source of Truth for online SmartBox Cellular connectivity health.
+    Flags a real Cellular Issue when any of these live conditions occur:
+      - Modem USB disconnected (CPU-Modem != Connected)
+      - No Internet / Data Quota exhausted
+      - SIM Not Detected / Not Ready
+      - Weak Signal (RSRP < -105 dBm or CSQ == 99)
+    """
+    raw = raw_payload if isinstance(raw_payload, dict) else {}
+    cpu_modem = str(cel_item.get("cpu_modem") or "").strip()
+    modem_ok = cpu_modem == "Connected"
+    sim_st = str(cel_item.get("sim_status") or "").strip()
+    sim_low = sim_st.lower()
+    data_st = str(cel_item.get("data_status") or "").strip().lower()
+    is_quota = bool(cel_item.get("is_quota_empty")) or "quota" in sim_low
+    is_no_internet = is_quota or data_st == "no internet"
+    is_sim_ok = (not is_no_internet) and any(k in sim_low for k in ("ready", "aktif", "active", "inserted"))
+
+    rsrp_val: Optional[float] = None
+    raw_rsrp = cel_item.get("signal_rsrp")
+    if isinstance(raw_rsrp, (int, float)):
+        rsrp_val = float(raw_rsrp)
+    elif isinstance(raw_rsrp, str) and "dbm" in raw_rsrp.lower():
+        import re as _re
+        m = _re.search(r"-?\d+(?:\.\d+)?", raw_rsrp)
+        if m:
+            try:
+                rsrp_val = float(m.group(0))
+            except ValueError:
+                rsrp_val = None
+    if rsrp_val is None:
+        sig = (raw.get("cellular_sim") or {}).get("signal") or {}
+        if isinstance(sig.get("rsrp_dbm"), (int, float)):
+            rsrp_val = float(sig["rsrp_dbm"])
+        elif isinstance(sig.get("rssi_dbm"), (int, float)):
+            rsrp_val = float(sig["rssi_dbm"])
+        elif isinstance(sig.get("csq"), (int, float)) and 0 <= int(sig["csq"]) <= 31:
+            rsrp_val = float(-113 + 2 * int(sig["csq"]))
+
+    provider = str(cel_item.get("provider") or "").strip()
+    prov_disp = provider if provider and provider not in ("-", "N/A", "No SIM") else "Cellular"
+
+    if not modem_ok:
+        return {
+            "is_issue": True,
+            "severity": "critical",
+            "cause_label": "Modem USB Disconnected",
+            "summary": "Device CPU cannot communicate with 4G USB modem",
+        }
+    if is_no_internet:
+        reason = str(cel_item.get("no_internet_reason") or "").strip().lower()
+        if not reason:
+            reason = "quota_empty" if is_quota else "ping_timeout"
+        if reason == "quota_empty" or is_quota:
+            desc = f"{prov_disp} radio connected, but cellular data quota is empty / expired"
+        elif reason == "ppp_down":
+            desc = f"{prov_disp} radio connected, but cellular PPP data link is down"
+        else:
+            desc = f"{prov_disp} radio connected, but internet ping is not responding (100% loss)"
+        return {
+            "is_issue": True,
+            "severity": "critical",
+            "cause_label": "No Internet",
+            "summary": desc,
+        }
+    if not is_sim_ok:
+        return {
+            "is_issue": True,
+            "severity": "warning",
+            "cause_label": "SIM Not Detected",
+            "summary": f"SIM card missing or unreadable ({sim_st or 'Not Detected'})",
+        }
+    if rsrp_val is not None and rsrp_val < -105:
+        return {
+            "is_issue": True,
+            "severity": "warning",
+            "cause_label": "Weak Signal",
+            "summary": f"{prov_disp} signal is weak ({int(round(rsrp_val))} dBm — below -105 dBm)",
+        }
+
+    rsrp_txt = f"{int(round(rsrp_val))} dBm" if rsrp_val is not None else "-"
+    q_lbl = (
+        "Excellent" if (rsrp_val is not None and rsrp_val >= -85)
+        else "Good" if (rsrp_val is not None and rsrp_val >= -95)
+        else "Fair" if (rsrp_val is not None and rsrp_val >= -105)
+        else "OK"
+    )
+    return {
+        "is_issue": False,
+        "severity": "ok",
+        "cause_label": "Connected",
+        "summary": f"{prov_disp} • {rsrp_txt} ({q_lbl}) • SIM Ready",
+    }
+
+
 class CellularService:
     """
     Service layer for Cellular Connectivity Monitoring:
@@ -19,7 +118,32 @@ class CellularService:
     def __init__(self):
         self._live_gateways: Dict[str, Dict[str, Any]] = {}
         self._device_locations: Dict[str, str] = {}
+        self._issue_streaks: Dict[str, Dict[str, int]] = {}
+        self._last_valid_cache: Dict[str, Dict[str, Optional[str]]] = {}
         self._load_persisted_telemetry()
+
+    def _check_debounced(
+        self,
+        device_id: str,
+        key: str,
+        is_triggered: bool,
+        save_cache: bool,
+        threshold: int = 5,
+    ) -> bool:
+        """
+        Requires `threshold` consecutive live MQTT payloads (~5 min) before escalating
+        transient cellular faults. On initial DB hydration (`save_cache=False`) or first-ever
+        packet for a gateway, trusts the payload immediately so persistent faults show on startup.
+        """
+        streaks = self._issue_streaks.setdefault(device_id, {})
+        if not is_triggered:
+            streaks[key] = 0
+            return False
+        if not save_cache or device_id not in self._live_gateways:
+            streaks[key] = threshold
+            return True
+        streaks[key] = streaks.get(key, 0) + 1
+        return streaks[key] >= threshold
 
     def _cache_path(self) -> str:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -36,6 +160,7 @@ class CellularService:
                 self._device_locations[dev_id] = p["location"]
             self.update_from_telemetry(p, save_cache=False)
         self._hydrate_incident_counts()
+        self._hydrate_last_valid_cellular()
         logger.info(f"CellularService: Hydrated {len(self._live_gateways)} gateway(s)")
         self._sync_freshness()
 
@@ -67,10 +192,58 @@ class CellularService:
         except Exception as e:
             logger.debug(f"Failed to hydrate incident counts: {e}")
 
+    def _hydrate_last_valid_cellular(self):
+        """Preloads last valid provider & RSRP from PostgreSQL for gateways currently missing live cellular readings."""
+        missing_ids = [
+            dev_id for dev_id, gdata in self._live_gateways.items()
+            if not self._last_valid_cache.get(dev_id, {}).get("rsrp")
+            or not self._last_valid_cache.get(dev_id, {}).get("provider")
+        ]
+        if not missing_ids:
+            return
+        try:
+            from sqlalchemy import text
+            from app.core.database import SessionLocal
+            db = SessionLocal()
+            try:
+                rows = db.execute(
+                    text("""
+                        SELECT DISTINCT ON (d.name)
+                               d.name, h.operator, h.signal_rsrp, h.signal_csq
+                        FROM gateway_telemetry_history h
+                        JOIN devices d ON d.id = h.device_id
+                        WHERE d.name = ANY(:names)
+                          AND (
+                              (h.signal_rsrp IS NOT NULL AND h.signal_rsrp BETWEEN -140 AND -30)
+                              OR (h.signal_csq IS NOT NULL AND h.signal_csq > 0 AND h.signal_csq < 99)
+                          )
+                        ORDER BY d.name, h.recorded_at DESC
+                    """),
+                    {"names": missing_ids},
+                ).fetchall()
+                for name, op, rsrp, csq in rows:
+                    rsrp_str = None
+                    if rsrp is not None and -140 <= rsrp <= -30:
+                        rsrp_str = f"{int(round(rsrp))} dBm"
+                    elif csq is not None and 0 < int(csq) < 99:
+                        rsrp_str = f"{int(-113 + 2 * int(csq))} dBm"
+                    prov_str = op.strip() if (isinstance(op, str) and op.strip() not in ("", "-", "N/A", "No SIM")) else None
+                    cur = self._last_valid_cache.setdefault(name, {})
+                    if prov_str and not cur.get("provider"):
+                        cur["provider"] = prov_str
+                    if rsrp_str and not cur.get("rsrp"):
+                        cur["rsrp"] = rsrp_str
+            finally:
+                db.close()
+        except Exception as e:
+            logger.debug(f"Failed to hydrate last valid cellular cache: {e}")
+
     def reload_telemetry_cache(self):
         """Flushes in-memory gateway states, reloads from PostgreSQL, and overwrites telemetry_cache.json with clean data."""
         self._live_gateways.clear()
         self._device_locations.clear()
+        self._issue_streaks.clear()
+        self._last_valid_cache.clear()
         self._load_persisted_telemetry()
         try:
             cache_file = self._cache_path()
@@ -103,6 +276,23 @@ class CellularService:
         # Resolusi status dari System Log per-menit MQTT (Prioritas Utama)
         modem_connected, sim_inserted, log_modem_cpu, log_sim = self._parse_cellular_from_logs(nms_payload)
 
+        prev_entry = self._live_gateways.get(device_id, {})
+        prev_item = prev_entry.get("item", {})
+        prev_detail = prev_entry.get("detail", {})
+        prev_sig = prev_detail.get("signal_strength", {})
+        prev_net = prev_detail.get("network_sim", {})
+
+        # 5x (~5 min) debounce for transient Modem USB disconnect & SIM missing glitches
+        raw_modem_disc = not modem_connected
+        if not self._check_debounced(device_id, "modem_disconnected", raw_modem_disc, save_cache, 5):
+            if raw_modem_disc and prev_item.get("cpu_modem") == "Connected":
+                modem_connected = True
+
+        raw_sim_missing = modem_connected and (not sim_inserted)
+        if not self._check_debounced(device_id, "sim_missing", raw_sim_missing, save_cache, 5):
+            if raw_sim_missing and "ready" in str(prev_item.get("sim_status") or "").lower():
+                sim_inserted = True
+
         operator = sim.get("operator", "N/A")
         if not modem_connected or not sim_inserted:
             operator = "No SIM"
@@ -124,10 +314,29 @@ class CellularService:
             rsrp_val = -(113 - 2 * csq)
             rsrp_str = f"{rsrp_val} dBm"
             bars = 5 if csq >= 25 else (4 if csq >= 20 else (3 if csq >= 15 else (2 if csq >= 10 else 1)))
+        elif modem_connected and sim_inserted and (raw_modem_disc or raw_sim_missing):
+            # Held valid state during <5 min transient glitch: keep previous signal reading consistent
+            prev_rsrp_num = prev_sig.get("rsrp")
+            if isinstance(prev_rsrp_num, (int, float)) and prev_rsrp_num < 0:
+                rsrp_val = int(round(prev_rsrp_num))
+                rsrp_str = f"{rsrp_val} dBm"
+                bars = prev_item.get("signal_bars", 3)
+            else:
+                rsrp_val = None
+                rsrp_str = "-"
+                bars = 0
         else:
             rsrp_val = None
             rsrp_str = "-"
             bars = 0
+
+        # 5x (~5 min) debounce for transient Weak Signal dips (< -105 dBm)
+        raw_weak_sig = modem_connected and sim_inserted and (rsrp_val is not None and rsrp_val < -105)
+        if not self._check_debounced(device_id, "weak_signal", raw_weak_sig, save_cache, 5):
+            if raw_weak_sig and isinstance(prev_sig.get("rsrp"), (int, float)) and prev_sig.get("rsrp") >= -105:
+                rsrp_val = int(round(prev_sig["rsrp"]))
+                rsrp_str = f"{rsrp_val} dBm"
+                bars = prev_item.get("signal_bars", bars)
 
         temp_c = int(cpu.get("temperature_c", 45))
         from app.services.sla_calculator_service import sla_calculator_service
@@ -173,24 +382,49 @@ class CellularService:
         packet_loss_pct = data_traffic.get("packet_loss_pct", 0.0)
         ping_ms = data_traffic.get("ping_ms")
 
+        # Only treat as immediate quota_empty when sms_quota_history explicitly reports 0 GB / habis / expired.
+        # Generic "Aliran Data Mati" / PPP link down logs must go through the 5x (~5 min) debounce below.
         is_quota_empty = (
             modem_connected and sim_inserted and (
                 (quota_gb is not None and quota_gb == 0.0) or
-                ("habis" in quota_str or "expired" in quota_str or "0 gb" in quota_str) or
-                (flow_status == "FAIL" and ("kuota" in flow_msg or "paket data" in flow_msg or "data block" in flow_msg)) or
-                ("aliran data mati" in str(log_sim).lower() or "kuota habis" in str(log_sim).lower())
+                ("habis" in quota_str or "expired" in quota_str or "0 gb" in quota_str)
             )
         )
-        is_internet_down = is_quota_empty or (
-            modem_connected and sim_inserted and (
-                (flow_status == "FAIL") or
-                (packet_loss_pct >= 99.0 and (ping_ms is None or ping_ms == 0))
-            )
+        raw_ppp_down = (not is_quota_empty) and modem_connected and sim_inserted and (flow_status == "FAIL")
+        raw_ping_timeout = (
+            (not is_quota_empty)
+            and (not raw_ppp_down)
+            and modem_connected
+            and sim_inserted
+            and packet_loss_pct >= 99.0
+            and (ping_ms is None or ping_ms == 0)
         )
+        debounced_ppp = self._check_debounced(device_id, "ppp_down", raw_ppp_down, save_cache, 5)
+        debounced_ping = self._check_debounced(device_id, "ping_timeout", raw_ping_timeout, save_cache, 5)
+
+        if is_quota_empty:
+            is_internet_down = True
+            no_internet_reason = "quota_empty"
+        elif debounced_ppp:
+            is_internet_down = True
+            no_internet_reason = "ppp_down"
+        elif debounced_ping:
+            is_internet_down = True
+            no_internet_reason = "ping_timeout"
+        else:
+            is_internet_down = False
+            no_internet_reason = None
 
         cpu_modem_status = "Connected" if modem_connected else "Not Connected"
         sim_status_label = "Ready" if (modem_connected and sim_inserted) else "Not Detected"
         data_status_label = "No Internet" if is_internet_down else "Normal"
+
+        if modem_connected and sim_inserted:
+            lv = self._last_valid_cache.setdefault(device_id, {})
+            if operator and operator not in ("-", "N/A", "No SIM"):
+                lv["provider"] = operator
+            if rsrp_val is not None and -140 <= rsrp_val <= -30:
+                lv["rsrp"] = f"{int(round(rsrp_val))} dBm"
 
         raw_modem_model = modem.get("model") or "-"
         if any(bad in raw_modem_model.lower() for bad in ["tidak", "not", "fail", "terputus", "none"]) or not modem_connected:
@@ -258,6 +492,7 @@ class CellularService:
             "last_update": clean_update,
             "is_quota_empty": is_quota_empty,
             "data_status": data_status_label,
+            "no_internet_reason": no_internet_reason,
         }
 
         ports = modem.get("serial_ports", [])
@@ -287,18 +522,18 @@ class CellularService:
         is_last_known = False
 
         if last_rsrp is None or not (modem_connected and sim_inserted):
-            # Pertahankan data sinyal valid sebelum terputus / offline
-            if prev_sig.get("rsrp") and prev_sig.get("rsrp") != -115:
+            # Pertahankan data sinyal valid sebelumnya jika memang ada (tanpa nilai palsu -69)
+            if prev_sig.get("rsrp") and prev_sig.get("rsrp") not in (-115, None):
                 last_rsrp = prev_sig.get("rsrp")
-                last_csq = prev_sig.get("csq", 24)
+                last_csq = prev_sig.get("csq")
             else:
-                last_rsrp = -69
-                last_csq = 24
+                last_rsrp = None
+                last_csq = None
             is_last_known = True
 
-        sig_max_str = f"CSQ {last_csq} ({sim.get('signal', {}).get('status', 'Excellent')})" if not is_last_known else f"CSQ {last_csq} (Last Known)"
-        sig_min_str = "Min -115 dBm" if not is_last_known else f"Min {last_rsrp - 5} dBm"
-        sig_avg_str = f"Avg {last_rsrp} dBm"
+        sig_max_str = f"CSQ {last_csq} ({sim.get('signal', {}).get('status', 'Excellent')})" if (not is_last_known and last_csq is not None) else (f"CSQ {last_csq} (Last Known)" if last_csq is not None else "No Signal")
+        sig_min_str = "Min -115 dBm" if not is_last_known else (f"Min {last_rsrp - 5} dBm" if last_rsrp is not None else "-")
+        sig_avg_str = f"Avg {last_rsrp} dBm" if last_rsrp is not None else "-"
 
         net_type_val = "4G" if "4G" in str(sim.get("network_mode")) else ("3G" if "3G" in str(sim.get("network_mode")) else (prev_net.get("network_type") or "4G"))
         net_sub_val = "(LTE)" if "4G" in str(net_type_val) else (prev_net.get("network_sub") or "(LTE)")
@@ -341,19 +576,27 @@ class CellularService:
                 "max_rsrp": sig_max_str,
                 "min_rsrp": sig_min_str,
                 "avg_rsrp": sig_avg_str,
-                "sparkline": [last_rsrp - 2, last_rsrp - 1, last_rsrp - 2, last_rsrp, last_rsrp, last_rsrp],
+                "sparkline": (
+                    [last_rsrp - 2, last_rsrp - 1, last_rsrp - 2, last_rsrp, last_rsrp, last_rsrp]
+                    if last_rsrp is not None
+                    else []
+                ),
             },
             "network_sim": {
                 "network_type": net_type_val,
                 "network_sub": net_sub_val,
-                "operator": operator if (operator != "N/A" and operator != "No SIM") else (prev_net.get("operator") or "IND TELKOMSEL"),
+                "operator": (
+                    operator
+                    if (operator and operator not in ("N/A", "No SIM"))
+                    else (prev_net.get("operator") if (prev_net.get("operator") and prev_net.get("operator") not in ("N/A", "No SIM")) else "No SIM")
+                ),
                 "sim_status": sim_status_label,
                 "is_quota_empty": is_quota_empty,
                 "data_status": data_status_label,
                 "quota_main_gb": quota_gb,
                 "quota_info": quota_hist.get("quota_info") or ("Sisa Kuota: 0 GB (Habis)" if is_quota_empty else "N/A"),
-                "imsi": sim.get("imsi", "N/A") if sim.get("imsi", "N/A") != "N/A" else prev_net.get("imsi", "510109015035323"),
-                "iccid": sim.get("iccid", "N/A") if sim.get("iccid", "N/A") != "N/A" else prev_net.get("iccid", "8962100090150353236"),
+                "imsi": sim.get("imsi") if (sim.get("imsi") and sim.get("imsi") != "N/A") else (prev_net.get("imsi") or "-"),
+                "iccid": sim.get("iccid") if (sim.get("iccid") and sim.get("iccid") != "N/A") else (prev_net.get("iccid") or "-"),
                 "phone_number": sim.get("msisdn", "N/A") if sim.get("msisdn", "N/A") != "N/A" else prev_net.get("phone_number", "-"),
                 "data_upload": tx_human,
                 "data_download": rx_human,
@@ -509,7 +752,7 @@ class CellularService:
                 if "cpu_modem" in detail:
                     detail["cpu_modem"]["status"] = "Not Connected"
                     detail["cpu_modem"]["message"] = (
-                        f"Komunikasi telemetri gateway terhenti selama {int(age_sec // 60)} menit (Batas 1 jam)"
+                        f"Komunikasi telemetri device terhenti selama {int(age_sec // 60)} menit (Batas 15 menit)"
                     )
             else:
                 # Masih aktif menerima telemetri dalam 1 jam terakhir -> Status strictly "Online"
@@ -625,6 +868,10 @@ class CellularService:
                 "total_gateways": 0,
                 "online": 0,
                 "online_percent": 0.0,
+                "connected": 0,
+                "connected_percent": 0.0,
+                "cellular_issue": 0,
+                "cellular_issue_percent": 0.0,
                 "offline": 0,
                 "offline_percent": 0.0,
                 "degraded": 0,
@@ -635,38 +882,71 @@ class CellularService:
                 "smartbox_putih": {"name": "SmartBox Putih", "model": "Rockchip RK3328", "total": 0, "online": 0, "offline": 0, "degraded": 0, "warning": 0},
             }
 
-        online = sum(1 for g in gateways if g.get("status") == "Online")
-        offline = sum(1 for g in gateways if g.get("status") == "Offline")
-        warning = sum(1 for g in gateways if g.get("status") in ("Warning", "Degraded"))
+        connected = 0
+        cellular_issue = 0
+        offline = 0
+        hitam_total = 0
+        hitam_online = 0
+        hitam_offline = 0
+        hitam_issue = 0
+        putih_total = 0
+        putih_online = 0
+        putih_offline = 0
+        putih_issue = 0
 
-        hitam_total = sum(1 for g in gateways if "Hitam" in g.get("type", ""))
-        hitam_online = sum(1 for g in gateways if "Hitam" in g.get("type", "") and g.get("status") == "Online")
-        hitam_offline = sum(1 for g in gateways if "Hitam" in g.get("type", "") and g.get("status") == "Offline")
-        hitam_warning = sum(1 for g in gateways if "Hitam" in g.get("type", "") and g.get("status") in ("Warning", "Degraded"))
+        for g in gateways:
+            is_off = str(g.get("status", "")).lower() == "offline"
+            is_black = "hitam" in str(g.get("type", "")).lower() or "black" in str(g.get("type", "")).lower()
+            if is_black:
+                hitam_total += 1
+            else:
+                putih_total += 1
 
-        putih_total = total - hitam_total
-        putih_online = online - hitam_online
-        putih_offline = offline - hitam_offline
-        putih_warning = warning - hitam_warning
+            if is_off:
+                offline += 1
+                if is_black:
+                    hitam_offline += 1
+                else:
+                    putih_offline += 1
+            else:
+                ev = evaluate_cellular_health(g, self._live_gateways.get(g.get("id"), {}).get("raw"))
+                if ev["is_issue"]:
+                    cellular_issue += 1
+                    if is_black:
+                        hitam_issue += 1
+                    else:
+                        putih_issue += 1
+                else:
+                    connected += 1
+                    if is_black:
+                        hitam_online += 1
+                    else:
+                        putih_online += 1
+
+        online = connected + cellular_issue
 
         return {
             "total_gateways": total,
             "online": online,
             "online_percent": round((online / total) * 100, 1),
+            "connected": connected,
+            "connected_percent": round((connected / total) * 100, 1),
+            "cellular_issue": cellular_issue,
+            "cellular_issue_percent": round((cellular_issue / total) * 100, 1),
             "offline": offline,
             "offline_percent": round((offline / total) * 100, 1),
-            "degraded": warning,
-            "degraded_percent": round((warning / total) * 100, 1),
-            "warning": warning,
-            "warning_percent": round((warning / total) * 100, 1),
+            "degraded": cellular_issue,
+            "degraded_percent": round((cellular_issue / total) * 100, 1),
+            "warning": cellular_issue,
+            "warning_percent": round((cellular_issue / total) * 100, 1),
             "smartbox_hitam": {
                 "name": "SmartBox Hitam",
                 "model": "Raspberry Pi 3B+",
                 "total": hitam_total,
                 "online": hitam_online,
                 "offline": hitam_offline,
-                "degraded": hitam_warning,
-                "warning": hitam_warning,
+                "degraded": hitam_issue,
+                "warning": hitam_issue,
             },
             "smartbox_putih": {
                 "name": "SmartBox Putih",
@@ -674,8 +954,8 @@ class CellularService:
                 "total": putih_total,
                 "online": putih_online,
                 "offline": putih_offline,
-                "degraded": putih_warning,
-                "warning": putih_warning,
+                "degraded": putih_issue,
+                "warning": putih_issue,
             },
         }
 
@@ -930,6 +1210,34 @@ class CellularService:
                 return int(g.get("incident_count") or g.get("trouble_events_count") or 0)
             return sorted(items, key=incident_rank, reverse=is_desc)
 
+        if key in ("condition", "condition_label"):
+            from app.services.system_health_service import system_health_service, build_factual_condition
+            sev_order = {"critical": 0, "warning": 1, "neutral": 2, "ok": 3}
+
+            def condition_rank(g: Dict[str, Any]) -> tuple:
+                dev_id = g.get("id", "")
+                g_live = self._live_gateways.get(dev_id, {})
+                is_off = str(g.get("status", "")).lower() == "offline"
+                if is_off:
+                    sh_live = system_health_service._live_gateways.get(dev_id, {})
+                    cond = build_factual_condition(
+                        table_item=sh_live.get("table_item", g),
+                        raw_payload=g_live.get("raw"),
+                        dev_id=dev_id,
+                        is_offline=True,
+                        last_seen_epoch=g_live.get("last_seen_epoch"),
+                        scope="cellular",
+                    )
+                    sev = sev_order.get(cond.get("condition_severity", "neutral"), 2)
+                    lbl = str(cond.get("condition_label", "")).lower()
+                else:
+                    ev = evaluate_cellular_health(g, g_live.get("raw"))
+                    sev = sev_order.get(ev.get("severity", "ok"), 3)
+                    lbl = str(ev.get("cause_label", "")).lower()
+                return (sev, lbl)
+
+            return sorted(items, key=condition_rank, reverse=is_desc)
+
         return items
 
     def get_gateways_paged(
@@ -1007,10 +1315,23 @@ class CellularService:
 
         if status and isinstance(status, str) and status not in ("All Statuses", "Semua Status", "All"):
             st_query = status.strip().lower()
-            if st_query in ("warning", "degraded"):
+            if st_query in ("cellular_issue", "cellular issue", "issue", "warning", "degraded"):
                 filtered = [
                     g for g in filtered
-                    if g.get("status", "").lower() in ("warning", "degraded")
+                    if str(g.get("status", "")).lower() != "offline"
+                    and evaluate_cellular_health(
+                        g,
+                        self._live_gateways.get(g.get("id"), {}).get("raw"),
+                    )["is_issue"]
+                ]
+            elif st_query in ("connected", "healthy"):
+                filtered = [
+                    g for g in filtered
+                    if str(g.get("status", "")).lower() != "offline"
+                    and not evaluate_cellular_health(
+                        g,
+                        self._live_gateways.get(g.get("id"), {}).get("raw"),
+                    )["is_issue"]
                 ]
             else:
                 filtered = [
@@ -1040,7 +1361,41 @@ class CellularService:
         total_pages = max(1, (total_items + page_size - 1) // page_size)
 
         start_index = (page - 1) * page_size
-        items = filtered[start_index : start_index + page_size]
+        raw_items = filtered[start_index : start_index + page_size]
+
+        from app.services.system_health_service import system_health_service, build_factual_condition
+        items = []
+        for row_item in raw_items:
+            entry = dict(row_item)
+            dev_id = entry.get("id")
+            g_live = self._live_gateways.get(dev_id, {})
+            sh_live = system_health_service._live_gateways.get(dev_id, {})
+            is_off = str(entry.get("status", "")).lower() == "offline"
+            raw_p = g_live.get("raw")
+            if is_off:
+                cond = build_factual_condition(
+                    table_item=sh_live.get("table_item", entry),
+                    raw_payload=raw_p,
+                    dev_id=dev_id,
+                    is_offline=True,
+                    last_seen_epoch=g_live.get("last_seen_epoch"),
+                    scope="cellular",
+                )
+                entry["condition_label"] = cond["condition_label"]
+                entry["condition_desc"] = cond["condition_desc"]
+                entry["condition_severity"] = cond["condition_severity"]
+                entry["cellular_issue"] = False
+                entry["offline_duration"] = cond["offline_duration"]
+            else:
+                cel_eval = evaluate_cellular_health(entry, raw_p)
+                entry["condition_label"] = cel_eval["cause_label"]
+                entry["condition_desc"] = cel_eval["summary"]
+                entry["condition_severity"] = cel_eval["severity"]
+                entry["cellular_issue"] = cel_eval["is_issue"]
+                entry["offline_duration"] = None
+            entry["last_valid_provider"] = self._last_valid_cache.get(dev_id, {}).get("provider")
+            entry["last_valid_rsrp"] = self._last_valid_cache.get(dev_id, {}).get("rsrp")
+            items.append(entry)
 
         missing_devs = [g.get("id") for g in items if g.get("incident_count") is None]
         if missing_devs:
@@ -1266,8 +1621,38 @@ class CellularService:
                     .limit(10)
                     .all()
                 )
+                # Find last valid cellular row (when signal/SIM/modem was actually working)
+                last_valid_row = None
+                for r in reversed(rows):
+                    has_rsrp = r.signal_rsrp is not None and -140 <= r.signal_rsrp <= -40
+                    has_csq = r.signal_csq is not None and 0 < r.signal_csq < 99
+                    if has_rsrp or has_csq:
+                        last_valid_row = r
+                        break
+                last_valid_provider = None
+                if last_valid_row is not None:
+                    try:
+                        raw_lv = (
+                            db.query(GatewayTelemetryHistory.raw_payload)
+                            .filter(
+                                GatewayTelemetryHistory.device_id == target_uuid,
+                                GatewayTelemetryHistory.recorded_at == last_valid_row.recorded_at,
+                            )
+                            .first()
+                        )
+                        if raw_lv and isinstance(raw_lv[0], dict):
+                            op_lv = (raw_lv[0].get("cellular_sim") or {}).get("operator")
+                            if op_lv and str(op_lv).strip() not in ("", "-", "N/A", "No SIM"):
+                                last_valid_provider = str(op_lv).strip()
+                    except Exception:
+                        pass
+            else:
+                last_valid_row = None
+                last_valid_provider = None
         except Exception as e:
             logger.error(f"Error querying telemetry history for {dev_id}: {e}")
+            last_valid_row = None
+            last_valid_provider = None
         finally:
             db.close()
 
@@ -1389,12 +1774,12 @@ class CellularService:
         now_wib_sig = datetime.now(timezone.utc).astimezone(WIB)
 
         curr_rsrp = detail.get("signal_strength", {}).get("rsrp")
-        if curr_rsrp is None or curr_rsrp == -115:
-            curr_rsrp = -69
-        curr_csq = detail.get("signal_strength", {}).get("csq") or 24
+        if curr_rsrp == -115:
+            curr_rsrp = None
+        curr_csq = detail.get("signal_strength", {}).get("csq")
 
-        # Fallback synthesis if DB/logs have no historical records for today
-        if not signal_history_list:
+        # Fallback synthesis ONLY when device has an active valid signal reading (never fabricate fake -69 dBm when disconnected)
+        if not signal_history_list and curr_rsrp is not None:
             base_rsrp = float(curr_rsrp)
             curr_hr = now_wib_sig.hour
             variations = [-2, 1, -1, 0, 2, -1, 1, 0, -2, 1, 0, -1, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0]
@@ -1470,30 +1855,6 @@ class CellularService:
                 if not (r[0].strftime("%Y-%m-%d") == today_iso and r[0].hour > disconnect_hour)
             ]
 
-            # Ensure valid pre-disconnect baseline exists up to disconnect_hour
-            today_pts = [pt for pt in signal_history_list if pt.get("date_iso") == today_iso]
-            if not today_pts:
-                base_rsrp = float(curr_rsrp)
-                d_key = now_wib_sig.strftime("%d %b")
-                day_num = now_wib_sig.day
-                variations = [-2, 0, -1, 1, 0]
-                for hr in range(disconnect_hour + 1):
-                    var = variations[hr % len(variations)]
-                    h_val = float(base_rsrp + var)
-                    time_str = f"{hr:02d}:00"
-                    pt_obj = {
-                        "date": f"{d_key} {time_str}",
-                        "date_iso": today_iso,
-                        "date_key": d_key,
-                        "day": day_num,
-                        "time": time_str,
-                        "hour": hr,
-                        "value": h_val,
-                    }
-                    signal_history_list.append(pt_obj)
-                    dt_pt = datetime.combine(now_wib_sig.date(), datetime.min.time()).replace(hour=hr, tzinfo=WIB)
-                    rsrp_records.append((dt_pt, h_val))
-
         month_start_iso = now_wib_sig.strftime("%Y-%m-01")
         period_end_iso = now_wib_sig.strftime("%Y-%m-%d")
         if signal_history_list:
@@ -1545,9 +1906,9 @@ class CellularService:
             detail["signal_strength"] = {
                 "rsrp": curr_rsrp,
                 "unit": "dBm",
-                "max_rsrp": f"{curr_rsrp} dBm",
-                "min_rsrp": f"{curr_rsrp} dBm",
-                "avg_rsrp": f"{curr_rsrp} dBm",
+                "max_rsrp": f"{curr_rsrp} dBm" if curr_rsrp is not None else "-",
+                "min_rsrp": f"{curr_rsrp} dBm" if curr_rsrp is not None else "-",
+                "avg_rsrp": f"{curr_rsrp} dBm" if curr_rsrp is not None else "-",
                 "max_time": "Current Data",
                 "min_time": "Current Data",
                 "csq": latest_csq,
@@ -1591,7 +1952,13 @@ class CellularService:
         try:
             from app.services.sla_calculator_service import sla_calculator_service
             sla = sla_calculator_service.calculate_device_sla(dev_id, live_payload=raw_payload)
-            NON_CELLULAR = ["kamera", "camera", "nvr", "dvr", "cctv", "rekaman", "recording", "harddisk", "hdd", "disk /", "flash storage", "zigbee", "sensor"]
+            NON_CELLULAR = [
+                "kamera", "camera", "nvr", "dvr", "cctv", "rekaman", "recording",
+                "harddisk", "hdd", "disk /", "flash storage", "zigbee", "sensor",
+                "power", "voltage", "brownout", "undervoltage", "blackout",
+                "overheat", "cpu temp", "cpu high", "ram ", "memory",
+                "watchdog", "sudden shutdown", "agent down",
+            ]
             for idx, ev in enumerate(sla.get("trouble_events", []), 1):
                 metric = (ev.get("metric") or "").lower()
                 cat = (ev.get("category") or "").lower()
@@ -1616,6 +1983,8 @@ class CellularService:
                     or ("offline" in desc and "camera" not in desc and "nvr" not in desc)
                 ):
                     raw_title = ev.get("title") or ev.get("description") or "Cellular Incident Alert"
+                    raw_title = re.sub(r"\bGateway\b", "Device", raw_title)
+                    raw_title = re.sub(r"\bgateway\b", "device", raw_title)
                     ev_epoch = ev.get("epoch")
                     if not ev_epoch:
                         raw_dt = ev.get("_raw_dt")
@@ -1642,159 +2011,51 @@ class CellularService:
         except Exception as e:
             logger.debug(f"Could not extract trouble events for {dev_id}: {e}")
 
-        # B. Parse recent_system_logs from MQTT telemetry stream
-        logs = (raw_payload or {}).get("recent_system_logs", [])
-        for idx, line in enumerate(reversed(logs), 1):
-            ts_m = re.match(r"\[(\d{4}-\d{2}-\d{2})\s+([\d:]+)\]", line)
-            if ts_m:
-                d_part, t_part = ts_m.group(1), ts_m.group(2)
-                try:
-                    log_dt = datetime.strptime(f"{d_part} {t_part}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB)
-                except ValueError:
-                    log_dt = datetime.strptime(f"{d_part} {t_part}", "%Y-%m-%d %H:%M").replace(tzinfo=WIB)
-                log_epoch = log_dt.timestamp()
-                ts = f"{d_part} {t_part}" if len(t_part) == 8 else f"{d_part} {t_part}:00"
-            else:
-                ts_any = re.match(r"\[([\d:]+)\]", line)
-                if ts_any:
-                    t_str = ts_any.group(1)
-                    try:
-                        t_obj = datetime.strptime(t_str, "%H:%M:%S").time()
-                    except ValueError:
-                        t_obj = datetime.strptime(t_str, "%H:%M").time()
-                    log_dt = datetime.combine(now_wib.date(), t_obj).replace(tzinfo=WIB)
-                    log_epoch = log_dt.timestamp()
-                    ts = log_dt.strftime("%Y-%m-%d %H:%M:%S")
-                else:
-                    log_epoch = payload_epoch
-                    ts = payload_wib_str
-
-            if "[MODEM-CPU:" in line or "[SIM:" in line:
-                modem_cpu = re.search(r"\[MODEM-CPU:\s*([^\]]+)\]", line)
-                sim_m = re.search(r"\[SIM:\s*([^\]]+)\]", line)
-                if modem_cpu:
-                    st = modem_cpu.group(1).strip()
-                    real_events.append({
-                        "id": f"log-modem-cpu-{idx}",
-                        "title": f"CPU – Modem Communication: {st}",
-                        "time": ts,
-                        "status": "success" if st == "OK" else "error",
-                        "event_type": "activity",
-                        "type": "activity",
-                        "epoch": log_epoch,
-                    })
-                if sim_m:
-                    sim_st = sim_m.group(1).strip()
-                    is_err = "NO_SIM" in sim_st or "ERR" in sim_st or "TIDAK" in sim_st.upper()
-                    real_events.append({
-                        "id": f"log-sim-{idx}",
-                        "title": f"SIM & Cellular Signal: {sim_st}",
-                        "time": ts,
-                        "status": "error" if is_err else "success",
-                        "event_type": "activity",
-                        "type": "activity",
-                        "epoch": log_epoch,
-                    })
-            elif any(k in line.lower() for k in ["modem", "cellular", "sim", "sinyal", "network", "csq", "rsrp", "operator", "ppp", "qmi", "disconnect"]):
-                if any(bad in line.lower() for bad in ["kamera", "camera", "nvr", "dvr", "cctv", "rekaman", "recording", "harddisk nvr", "hdd1", "disk /", "flash storage", "undervoltage"]):
-                    continue
-                clean_text = re.sub(r"^\[.*?\]\s*(\[.*?\]\s*)*", "", line).strip()
-                real_events.append({
-                    "id": f"log-alert-{idx}",
-                    "title": self._translate_log_to_en(clean_text),
-                    "time": ts,
-                    "status": "warning" if "[WARN" in line else "error" if "[ERR" in line else "info",
-                    "event_type": "activity",
-                    "type": "activity",
-                    "epoch": log_epoch,
-                })
-
-            if len(real_events) >= 30:
-                break
-
-        # Fallback if no logs available: provide authentic device status snapshot
-        if not real_events:
-            c_status = detail.get("cpu_modem", {}).get("status", "Not Connected")
-            net_type = detail.get("network_sim", {}).get("network_type", "4G")
-            oper = detail.get("network_sim", {}).get("operator", "Telkomsel")
-            real_events.append({
-                "id": "evt-live-modem",
-                "title": f"Cellular Modem & SIM ({oper} {net_type}): {c_status}",
-                "time": payload_wib_str,
-                "status": "success" if c_status in ["Healthy", "Connected", "Running", "OK"] else "warning",
-                "epoch": payload_epoch,
-            })
-
-        # Deduplicate events by normalized title to prevent duplicate entries
-        seen_titles = set()
+        # 1 Pintu: Events strictly sourced from sla_calculator_service (raw terminal logs belong in System Logs tab)
+        seen_events = set()
         deduped_events = []
         for ev in real_events:
-            norm_key = re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower())
-            if norm_key in seen_titles:
+            norm_key = (re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower()), str(ev.get("time", ""))[:16])
+            if norm_key in seen_events:
                 continue
-            seen_titles.add(norm_key)
+            seen_events.add(norm_key)
             deduped_events.append(ev)
         real_events = deduped_events
 
         # STRICTLY SORT DESCENDING: Newest/latest on top
         real_events.sort(key=lambda x: x.get("epoch", 0.0), reverse=True)
 
-        # Fallback if no logs available: provide authentic device status snapshot
-        if not real_events:
-            c_status = detail.get("cpu_modem", {}).get("status", "Not Connected")
-            net_type = detail.get("network_sim", {}).get("network_type", "4G")
-            sim_st = detail.get("network_sim", {}).get("sim_status", "Ready")
-            op = detail.get("network_sim", {}).get("operator", "N/A")
-            rsrp = detail.get("signal_strength", {}).get("rsrp", -85)
-            curr_time = detail.get("last_update", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-            real_events.append({
-                "id": "evt-live-cpu",
-                "title": f"CPU – Modem Communication: {c_status}",
-                "time": curr_time,
-                "status": "success" if c_status == "Connected" else "error",
-                "event_type": "activity",
-                "type": "activity",
-            })
-            real_events.append({
-                "id": "evt-live-sim",
-                "title": f"Cellular SIM Card: {sim_st} ({op})",
-                "time": curr_time,
-                "status": "success" if sim_st in ("Ready", "Active", "Aktif") else "warning",
-                "event_type": "activity",
-                "type": "activity",
-            })
-            real_events.append({
-                "id": "evt-live-sig",
-                "title": f"Radio Signal Strength: {rsrp} dBm ({net_type})",
-                "time": curr_time,
-                "status": "success" if rsrp >= -85 else ("warning" if rsrp >= -100 else "error"),
-                "event_type": "activity",
-                "type": "activity",
-            })
-
-        # If gateway is offline (> 1h without telemetry), prepend active offline alert to events:
-        g_live = self._live_gateways.get(dev_id, {})
-        is_offline = g_live.get("status") == "Offline" or detail.get("status") == "Offline"
-        if is_offline:
-            last_seen = g_live.get("last_seen_epoch") or payload_epoch
-            age_sec = max(0.0, time.time() - last_seen)
-            dur_m = int(age_sec // 60)
-            dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 else f"{dur_m}m"
-            if dur_m >= 1440:
-                dur_str = f"{dur_m // 1440}d {(dur_m % 1440) // 60}h"
-            real_events.insert(0, {
-                "id": "evt-offline-active",
-                "title": f"Device Offline: Cellular Telemetry Disconnected since {payload_wib_str} (Stopped sending data for {dur_str})",
-                "time": payload_wib_str,
-                "status": "error",
-                "duration": dur_str,
-                "category": "CELLULAR",
-                "event_type": "incident",
-                "type": "incident",
-                "epoch": now_wib.timestamp() + 1000,
-            })
-
+        # Compute last_valid_cellular (when modem/SIM/signal was last working)
+        last_valid_cellular = None
+        if last_valid_row is not None:
+            lv_dt = last_valid_row.recorded_at
+            lv_wib = (
+                lv_dt.replace(tzinfo=timezone.utc).astimezone(WIB)
+                if lv_dt.tzinfo is None
+                else lv_dt.astimezone(WIB)
+            )
+            lv_age = max(0.0, (now_wib - lv_wib).total_seconds())
+            lv_m = int(lv_age // 60)
+            if lv_m >= 1440:
+                lv_ago = f"{lv_m // 1440}d {(lv_m % 1440) // 60}h"
+            elif lv_m >= 60:
+                lv_ago = f"{lv_m // 60}h {lv_m % 60}m"
+            else:
+                lv_ago = f"{lv_m}m"
+            lv_rsrp = None
+            if last_valid_row.signal_rsrp is not None and -140 <= last_valid_row.signal_rsrp <= -40:
+                lv_rsrp = int(round(last_valid_row.signal_rsrp))
+            elif last_valid_row.signal_csq is not None and 0 < last_valid_row.signal_csq < 99:
+                lv_rsrp = int(-113 + 2 * int(last_valid_row.signal_csq))
+            last_valid_cellular = {
+                "time_wib": lv_wib.strftime("%d %b %Y, %H:%M WIB"),
+                "date_iso": lv_wib.strftime("%Y-%m-%d"),
+                "ago": lv_ago,
+                "rsrp": lv_rsrp,
+                "csq": last_valid_row.signal_csq,
+                "provider": last_valid_provider,
+            }
+        detail["last_valid_cellular"] = last_valid_cellular
         detail["events"] = real_events
 
         # Split events into incident events and routine cellular activity events
@@ -1833,7 +2094,7 @@ class CellularService:
             detail["last_incident"] = {
                 "title": "Device Offline: Cellular Telemetry Disconnected",
                 "duration": dur_str,
-                "message": f"Gateway offline sejak {payload_wib_str} ({dur_str} lalu). Telemetri sinyal berhenti.",
+                "message": f"Device offline sejak {payload_wib_str} ({dur_str} lalu). Telemetri sinyal berhenti.",
                 "time_wib": payload_wib_str,
                 "status": "active",
                 "disconnect_hour": 4,
@@ -1909,7 +2170,7 @@ class CellularService:
             age_sec = max(0.0, time.time() - last_seen)
             dur_m = int(age_sec // 60)
             dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 else f"{dur_m}m"
-            evidence_verdict = f"Gateway completely offline. No telemetry received since {payload_wib_str} ({dur_str} ago). Suspected power outage / power adapter failure / network uplink disconnected."
+            evidence_verdict = f"Device completely offline. No telemetry received since {payload_wib_str} ({dur_str} ago). Suspected power outage / power adapter failure / network uplink disconnected."
             evidence_items = [
                 {
                     "num": 1,
@@ -2095,7 +2356,7 @@ class CellularService:
                 {
                     "num": 4,
                     "label": "Data Traffic & Ping",
-                    "badge": f"Loss {packet_loss_pct or 0}% | Ping {ping_ms or 28} ms",
+                    "badge": f"Loss {packet_loss_pct or 0}% | Ping {f'{ping_ms} ms' if ping_ms is not None else '-'}",
                     "status": "good",
                     "detail": "Cellular data transmission running smoothly",
                 },
@@ -2126,39 +2387,90 @@ class CellularService:
 
         g_live = self._live_gateways.get(dev_id, {})
         c_item = g_live.get("item", {})
-        sh_live = system_health_service._live_gateways.get(dev_id, {})
-        t_item = sh_live.get("table_item", c_item)
         cond = build_factual_condition(
-            table_item=t_item,
+            table_item=c_item,
             raw_payload=raw_payload,
             dev_id=dev_id,
             is_offline=(not is_online_now),
             last_seen_epoch=g_live.get("last_seen_epoch"),
+            scope="cellular",
         )
         if is_online_now:
-            modem_ok = c_item.get("cpu_modem") == "Connected"
-            sim_st = str(c_item.get("sim_status", "")).lower()
-            is_sim_ok = any(k in sim_st for k in ["ready", "aktif", "active"])
-            if not modem_ok:
-                cond["condition_label"] = "Modem USB Disconnected"
-                cond["condition_desc"] = "Gateway CPU cannot communicate with 4G USB modem"
-                cond["condition_severity"] = "critical"
-            elif not is_sim_ok:
-                cond["condition_label"] = "SIM Card Not Ready"
-                cond["condition_desc"] = f"SIM status: {c_item.get('sim_status') or 'Not Ready'} • Provider: {c_item.get('provider') or '-'}"
-                cond["condition_severity"] = "warning"
+            cel_eval = evaluate_cellular_health(c_item, raw_payload)
+            cond["condition_label"] = cel_eval["cause_label"]
+            cond["condition_desc"] = cel_eval["summary"]
+            cond["condition_severity"] = cel_eval["severity"]
+            # Keep evidence_badges 100% consistent with cel_eval & c_item
+            c_modem_ok = str(c_item.get("cpu_modem") or "") == "Connected"
+            c_sim_low = str(c_item.get("sim_status") or "").strip().lower()
+            c_sim_ok = any(k in c_sim_low for k in ("ready", "aktif", "active", "inserted"))
+            c_rsrp = c_item.get("signal_rsrp")
+            if isinstance(c_rsrp, (int, float)) and c_modem_ok and c_sim_ok:
+                ri = int(round(c_rsrp))
+                ql, qt = (
+                    ("Excellent", "ok") if ri >= -85
+                    else ("Good", "ok") if ri >= -95
+                    else ("Fair", "warning") if ri >= -105
+                    else ("Poor", "critical")
+                )
+                sig_badge = {"label": f"Signal {ri} dBm ({ql})", "tone": qt}
             else:
-                cond["condition_label"] = "Cellular Connected"
-                cond["condition_desc"] = f"{c_item.get('provider') or 'Cellular'} • {c_item.get('signal_rsrp') or '-'} ({c_item.get('signal_quality') or 'OK'})"
-                cond["condition_severity"] = "ok"
+                sig_badge = {"label": "No Signal", "tone": "critical"}
+            cond["evidence_badges"] = [
+                sig_badge,
+                {"label": "Modem OK", "tone": "ok"} if c_modem_ok else {"label": "Modem Disconnected", "tone": "critical"},
+                {"label": "SIM Active", "tone": "ok"} if (c_modem_ok and c_sim_ok) else {"label": "SIM Not Ready", "tone": "critical"},
+            ]
 
         detail["condition_label"] = cond["condition_label"]
         detail["condition_desc"] = cond["condition_desc"]
         detail["condition_severity"] = cond["condition_severity"]
+        detail["cellular_issue"] = (not is_online_now) is False and evaluate_cellular_health(c_item, raw_payload)["is_issue"]
         detail["offline_duration"] = cond["offline_duration"]
         detail["last_seen_wib"] = cond["last_seen_wib"]
         detail["evidence_badges"] = cond["evidence_badges"]
         detail["recent_logs"] = cond["recent_logs"]
+
+        raw_sys = (raw_payload or {}).get("gateway_system") or {}
+        raw_ifaces = (raw_sys.get("network_gateway") or {}).get("interfaces") or {}
+        ppp10_ip = raw_ifaces.get("ppp10")
+        if ppp10_ip and str(ppp10_ip).strip() not in ("", "-", "N/A"):
+            detail["vpn_ip"] = str(ppp10_ip).strip()
+        elif not detail.get("vpn_ip"):
+            detail["vpn_ip"] = None
+
+        raw_cel = (raw_payload or {}).get("cellular_sim") or {}
+        raw_modem = (raw_payload or {}).get("modem_usb") or {}
+        net_sim_d = detail.get("network_sim") or {}
+        cpu_mod_d = detail.get("cpu_modem") or {}
+        sig_d = detail.get("signal_strength") or {}
+        raw_sig_str = c_item.get("signal_rsrp")
+        has_live_sig = bool(raw_sig_str and raw_sig_str != "-")
+        if is_online_now and (c_item.get("cpu_modem") != "Connected" or not has_live_sig):
+            snap_rsrp_str = None
+            snap_rsrp_num = None
+        else:
+            snap_rsrp_str = raw_sig_str if has_live_sig else (f"{sig_d.get('rsrp')} dBm" if isinstance(sig_d.get("rsrp"), (int, float)) else None)
+            snap_rsrp_num = sig_d.get("rsrp") if isinstance(sig_d.get("rsrp"), (int, float)) else None
+
+        detail["last_cellular_snapshot"] = {
+            "provider": c_item.get("provider") or net_sim_d.get("operator"),
+            "sim_status": c_item.get("sim_status") or net_sim_d.get("sim_status"),
+            "cpu_modem": c_item.get("cpu_modem") or cpu_mod_d.get("status"),
+            "modem_model": c_item.get("modem") or raw_modem.get("model") or cpu_mod_d.get("model"),
+            "signal_rsrp": snap_rsrp_str,
+            "rsrp_num": snap_rsrp_num,
+            "data_status": c_item.get("data_status") or detail.get("data_status"),
+            "is_quota_empty": bool(c_item.get("is_quota_empty")),
+            "no_internet_reason": c_item.get("no_internet_reason"),
+            "cellular_ip": raw_ifaces.get("ppp0") or detail.get("ip_address"),
+            "network_type": net_sim_d.get("network_type") or raw_cel.get("network_type"),
+            "apn": net_sim_d.get("apn") or raw_cel.get("apn"),
+            "iccid": net_sim_d.get("iccid") or raw_cel.get("iccid"),
+            "imei": cpu_mod_d.get("imei") or raw_modem.get("imei"),
+            "quota_main_gb": net_sim_d.get("quota_main_gb"),
+            "quota_info": net_sim_d.get("quota_info"),
+        }
 
         return detail
 

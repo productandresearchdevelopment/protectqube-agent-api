@@ -51,10 +51,10 @@ def classify_telemetry_reason(temp, csq, nvr_st, logs_str, payload, box_type):
     if sim_conn.get('status') == 'DISCONNECTED' or 'sim not detected' in combined or 'cpin' in combined:
         return "Kartu SIM Error / Tidak Terbaca", "Kartu SIM tidak terdeteksi di slot modem atau registrasi SIM ditolak operator.", "sim_error"
 
-    # 2. Modem RF Surge & Fluktuasi Daya (Sinyal drop memicu tegangan drop / watchdog)
-    has_watchdog_trigger = any(k in combined for k in ["watchdog warning", "karakter 's'", "cpu_nvr_offline", "reboot via arduino relay"])
-    if has_watchdog_trigger or nvr_st == 'DISCONNECTED':
-        return "Modem RF Surge / Fluktuasi Daya", "Sinyal seluler lemah memicu RF power spike modem saat transmisi, menyebabkan drop tegangan dan memicu proteksi daya.", "watchdog_relay"
+    # 2. Hardware Watchdog / Arduino Relay Reboot (strictly real watchdog trigger, NOT plain NVR disconnect)
+    has_watchdog_trigger = any(k in combined for k in ["watchdog warning", "karakter 's'", "reboot via arduino relay"])
+    if has_watchdog_trigger:
+        return "Watchdog Relay Reboot", "Hardware watchdog Arduino relay terpicu untuk me-reboot gateway pada payload terakhir.", "watchdog_relay"
 
     # 3. Power Loss / Mati Lampu PLN
     has_power_fail = (
@@ -204,6 +204,7 @@ class AIOpsDiagnosticsService:
         return {
             "reason": reason,
             "reason_desc": reason_desc,
+            "category": category_code,
             "evidence": {
                 "badge": badge,
                 "badge_color": badge_color,

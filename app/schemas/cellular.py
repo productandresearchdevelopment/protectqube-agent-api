@@ -84,6 +84,8 @@ class CellularGatewayItem(BaseModel):
     reason: Optional[str] = None
     reason_desc: Optional[str] = None
     evidence: Optional[Dict[str, Any]] = None
+    last_valid_provider: Optional[str] = None
+    last_valid_rsrp: Optional[str] = None
 
     class Config:
         extra = "allow"
@@ -131,12 +133,12 @@ class SignalHistoryPoint(BaseModel):
 
 
 class SignalStrengthDetail(BaseModel):
-    rsrp: int
-    unit: str
-    max_rsrp: str
-    min_rsrp: str
-    avg_rsrp: str
-    sparkline: List[float]
+    rsrp: Optional[int] = None
+    unit: str = "dBm"
+    max_rsrp: Optional[str] = "-"
+    min_rsrp: Optional[str] = "-"
+    avg_rsrp: Optional[str] = "-"
+    sparkline: List[float] = []
     max_time: Optional[str] = None
     min_time: Optional[str] = None
     csq: Optional[int] = None
