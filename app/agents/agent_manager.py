@@ -167,6 +167,27 @@ class GatewayAgentManager:
                 else:
                     if dev_obj.location and dev_obj.location.strip() and not dev_obj.location.startswith("Gateway "):
                         loc_name = dev_obj.location
+
+                # Auto-sync validated Indonesia GPS coordinates from MQTT site_info into devices.lat / devices.long
+                try:
+                    si = payload.get("site_info") if isinstance(payload.get("site_info"), dict) else {}
+                    raw_lat = si.get("latitude")
+                    raw_lng = si.get("longitude")
+                    if raw_lat is not None and raw_lng is not None:
+                        lat_v = float(raw_lat)
+                        lng_v = float(raw_lng)
+                        # Auto-swap if lat & lng were inverted in device config
+                        if 94.5 <= lat_v <= 141.5 and -11.5 <= lng_v <= 6.5:
+                            lat_v, lng_v = lng_v, lat_v
+                        if -11.5 <= lat_v <= 6.5 and 94.5 <= lng_v <= 141.5 and not (lat_v == 0.0 and lng_v == 0.0):
+                            lat_r = round(lat_v, 6)
+                            lng_r = round(lng_v, 6)
+                            if dev_obj.lat != lat_r or dev_obj.long != lng_r:
+                                dev_obj.lat = lat_r
+                                dev_obj.long = lng_r
+                except (TypeError, ValueError):
+                    pass
+
                 device_uuid = dev_obj.id
 
                 # Avoid inserting duplicate rows for the same timestamp (e.g. retained MQTT messages from broker)
@@ -283,11 +304,22 @@ class GatewayAgentManager:
             if "gateway_system" in payload or "cellular_sim" in payload:
                 from datetime import datetime, timezone, timedelta
                 WIB = timezone(timedelta(hours=7))
-                dev_dt_str = payload.get("datetime_utc7")
-                if dev_dt_str:
-                    payload["recorded_at"] = dev_dt_str.split(" (")[0]
-                elif not payload.get("recorded_at"):
-                    payload["recorded_at"] = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S")
+                is_retained = bool(getattr(msg, "retain", False))
+                if not is_retained:
+                    # Single Source of Truth: all live MQTT payloads use server time
+                    # (immune to device RTC resets to 1970/2000/2019/2023/2024 or clock drift)
+                    now_utc = datetime.now(timezone.utc)
+                    now_wib_str = now_utc.astimezone(WIB).strftime("%Y-%m-%d %H:%M:%S")
+                    payload["timestamp"] = now_utc.timestamp()
+                    payload["datetime_utc7"] = f"{now_wib_str} (UTC+7 / WIB)"
+                    payload["recorded_at"] = now_wib_str
+                else:
+                    # Retained broker replay on restart: keep original timestamp so truly offline devices stay Offline
+                    dev_dt_str = payload.get("datetime_utc7")
+                    if dev_dt_str:
+                        payload["recorded_at"] = dev_dt_str.split(" (")[0]
+                    elif not payload.get("recorded_at"):
+                        payload["recorded_at"] = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S")
 
                 mapped = self._map_nms_payload(payload)
                 self._latest_snapshot = mapped

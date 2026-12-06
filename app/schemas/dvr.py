@@ -167,6 +167,8 @@ class DVREventItem(BaseModel):
     status: str = "success"
     duration: Optional[str] = None
     epoch: Optional[float] = None
+    evidence: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class DVRGatewayDetailData(BaseModel):

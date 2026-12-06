@@ -79,7 +79,7 @@ def _detect_provider(raw_text: Any) -> str:
         return "Indosat"
     if any(k in txt for k in ("xl", "axiata", "axis", "smartfren", "51011", "51008", "51009")):
         return "XL Axiata"
-    return "Telkomsel"
+    return "Unknown"
 
 
 def classify_telemetry_reason(temp, csq, nvr_st, logs_str, payload, box_type):
@@ -95,15 +95,15 @@ def classify_telemetry_reason(temp, csq, nvr_st, logs_str, payload, box_type):
     combined = (str(logs_str or "") + " " + " ".join(str(x) for x in recent_logs)).lower()
 
     if sim_conn.get("status") == "DISCONNECTED" or "sim not detected" in combined or "cpin" in combined:
-        return "Kartu SIM Error / Tidak Terbaca", "Kartu SIM tidak terdeteksi di slot modem atau registrasi SIM ditolak operator.", "sim_error"
+        return "SIM Not Detected", "Last payload reported SIM missing or unreadable.", "sim_error"
 
     has_watchdog_trigger = any(
         k in combined for k in ["watchdog warning", "karakter 's'", "cpu_nvr_offline", "reboot via arduino relay"]
     )
     if has_watchdog_trigger or nvr_st == "DISCONNECTED":
         return (
-            "Modem RF Surge / Fluktuasi Daya",
-            "Kondisi sinyal radio seluler di lokasi lemah memicu RF power spike modem saat transmisi data, menyebabkan drop tegangan dan memicu proteksi daya PMIC.",
+            "Watchdog Reboot",
+            "Hardware watchdog relay triggered a device reboot in the last payload.",
             "watchdog_relay",
         )
 
@@ -117,15 +117,15 @@ def classify_telemetry_reason(temp, csq, nvr_st, logs_str, payload, box_type):
     )
     if has_power_fail:
         return (
-            "Mati Lampu & Baterai Habis / Undervoltage",
-            "Listrik PLN padam hingga baterai habis atau tegangan adaptor drop <4.63V.",
+            "Power / Voltage Drop",
+            "Last payload reported power loss, battery discharge, or low voltage.",
             "power_battery",
         )
 
     if (temp is not None and float(temp) >= 75.0) or "high_temp" in combined:
         return (
-            f"Suhu Panas Overheat ({temp}°C)",
-            f"Suhu CPU mencapai {temp}°C (Ambang batas aman ARM <75°C), memicu SoC thermal cutoff.",
+            f"High Temperature ({temp}°C)",
+            f"Last recorded CPU temperature reached {temp}°C (exceeded safe threshold).",
             "thermal",
         )
 
@@ -142,21 +142,21 @@ def classify_telemetry_reason(temp, csq, nvr_st, logs_str, payload, box_type):
 
     if has_low_signal:
         return (
-            f"Sinyal Seluler Drop (CSQ: {csq if csq is not None else 0})",
-            "Sinyal radio seluler hilang atau terputus dari BTS operator.",
+            f"Weak / Lost Signal (CSQ: {csq if csq is not None else 0})",
+            "Last payload reported weak or lost cellular signal.",
             "signal_loss",
         )
 
     if has_net_fail:
         if csq is not None and csq >= 10:
             return (
-                f"Paket Data / Internet Putus (CSQ: {csq})",
-                f"Sinyal seluler bagus (CSQ: {csq}), namun koneksi data TCP/IP internet terputus (Network is unreachable / Aliran data mati).",
+                f"No Internet (CSQ: {csq})",
+                "Signal and SIM active, but cellular internet data flow failed.",
                 "signal_loss",
             )
         return (
-            f"Sinyal Seluler Drop (CSQ: {csq if csq is not None else 0})",
-            "Sinyal seluler hilang dari BTS operator atau antarmuka data PPP down.",
+            f"Weak / Lost Signal (CSQ: {csq if csq is not None else 0})",
+            "Last payload reported weak or lost cellular signal.",
             "signal_loss",
         )
 
@@ -169,22 +169,22 @@ def classify_telemetry_reason(temp, csq, nvr_st, logs_str, payload, box_type):
     )
     if has_modem_fail:
         return (
-            "Modem USB 4G Disconnect / Freeze",
-            "Komunikasi USB CPU ke chip modem Quectel terputus atau port serial /dev/ttyUSB hilang.",
+            "Modem USB Disconnected",
+            "Last payload reported USB modem communication lost.",
             "modem_usb",
         )
 
     if box_type == "putih":
         if nvr_st in ["WARNING", "FAIL", "CRITICAL"] or "watchdog recovery" in combined:
             return (
-                "Modem RF Surge / Fluktuasi Daya",
-                "Smartbox Putih mengalami lonjakan konsumsi daya modem saat pelacakan sinyal berulang pada koneksi jaringan fluktuatif, memicu proteksi daya.",
+                "Watchdog Reboot",
+                "Hardware watchdog triggered a device reboot in the last payload.",
                 "watchdog_relay",
             )
 
     return (
-        "Mati Mendadak (Silent Cut / Sakelar Off)",
-        "Perangkat kehilangan daya mendadak di lokasi tanpa sempat mencatat panic log.",
+        "Sudden Offline",
+        "Device stopped reporting telemetry without a prior shutdown log.",
         "silent_cut",
     )
 
@@ -194,8 +194,8 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
         return {
             "badge": "Normal Online",
             "badge_color": "emerald",
-            "metrics": f"Suhu: {temp or '-'} | CSQ: {csq or '-'} | NVR: {nvr_st or 'OK'}",
-            "snippet": "Perangkat aktif mengirimkan telemetri secara periodik ke cloud.",
+            "metrics": f"Temp: {temp or '-'} | CSQ: {csq or '-'} | DVR: {nvr_st or 'OK'}",
+            "snippet": "Device is actively reporting telemetry.",
             "last_seen_wib": "-",
             "evidence_ts": None,
         }
@@ -213,18 +213,18 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
         if wd_logs:
             chosen = wd_logs[-1]
             return {
-                "badge": "RF Power Surge & Voltage Drop",
+                "badge": "Watchdog Reboot",
                 "badge_color": "amber",
-                "metrics": "Koneksi: Sinyal Lemah / Drop | Box: Smartbox Putih",
-                "snippet": "Terdeteksi lonjakan arus transmisi RF modem akibat sinyal seluler drop, memicu penurunan voltase catu daya di lokasi.",
+                "metrics": "Hardware watchdog triggered reboot",
+                "snippet": "Hardware watchdog relay triggered a device reboot in the last payload.",
                 "last_seen_wib": last_seen_wib,
                 "evidence_ts": _extract_log_timestamp(chosen) or last_seen_wib,
             }
         return {
-            "badge": "PMIC Voltage Cutoff (RF Surge)",
+            "badge": "Watchdog Reboot",
             "badge_color": "amber",
-            "metrics": "Koneksi: Power Surge | Box: Smartbox Putih",
-            "snippet": "Lonjakan transmisi radio modem saat sinyal lemah memicu penurunan voltase adaptor <4.6V sehingga chip proteksi daya (PMIC) memutus sistem.",
+            "metrics": "Hardware watchdog triggered reboot",
+            "snippet": "Hardware watchdog triggered a device reboot in the last payload.",
             "last_seen_wib": last_seen_wib,
             "evidence_ts": last_seen_wib,
         }
@@ -233,26 +233,25 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
         modem_hw = hw.get("modem_usb", {})
         modem_status = modem_hw.get("status", "FAIL")
         modem_logs = [l for l in logs if any(k in l.lower() for k in ["modem disconnected", "modem freeze", "cpu_modem_offline", "ttyusb"])]
-        chosen = modem_logs[-1] if modem_logs else (modem_hw.get("message") or "Perangkat modem USB terputus dari port serial host (/dev/ttyUSB).")
+        chosen = modem_logs[-1] if modem_logs else (modem_hw.get("message") or "Last payload reported USB modem communication lost.")
         return {
-            "badge": "Bus USB Modem Disconnect",
+            "badge": "Modem USB Disconnected",
             "badge_color": "purple",
-            "metrics": f"Modem USB: {modem_status} | Port: /dev/ttyUSB",
+            "metrics": f"Modem USB: {modem_status}",
             "snippet": chosen,
             "last_seen_wib": last_seen_wib,
             "evidence_ts": _extract_log_timestamp(chosen) or last_seen_wib,
         }
 
     if reason_cat == "power_battery":
-        pwr_summary = pwr.get("summary_log") or "Listrik PLN padam / tegangan drop"
         mains_online = pwr.get("is_mains_online")
         batt_pct = pwr.get("battery_percent")
         pwr_logs = [l for l in logs if any(k in l.lower() for k in ["undervoltage", "listrik pln padam", "ac power unplugged", "baterai", "tegangan"])]
-        chosen = pwr_logs[-1] if pwr_logs else f"Mains PLN: {'Online' if mains_online else 'PADAM'} | Baterai: {batt_pct if batt_pct is not None else 0}% | {pwr_summary}"
+        chosen = pwr_logs[-1] if pwr_logs else f"AC Power: {'Online' if mains_online else 'OFF'} | Battery: {batt_pct if batt_pct is not None else 0}%"
         return {
-            "badge": "Sensor Power / Undervoltage",
+            "badge": "Power / Voltage Drop",
             "badge_color": "amber",
-            "metrics": f"PLN: {'OFF' if mains_online is False else 'Drop'} | Batt: {batt_pct or 0}%",
+            "metrics": f"Power: {'OFF' if mains_online is False else 'Drop'} | Battery: {batt_pct or 0}%",
             "snippet": chosen,
             "last_seen_wib": last_seen_wib,
             "evidence_ts": _extract_log_timestamp(chosen) or last_seen_wib,
@@ -260,11 +259,11 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
 
     if reason_cat == "thermal":
         therm_logs = [l for l in logs if any(k in l.lower() for k in ["suhu", "temp", "panas", "high_temp"])]
-        chosen = therm_logs[-1] if therm_logs else f"Suhu CPU SoC melonjak ke {temp}°C (Batas aman ARM SoC <75°C), memicu shutdown darurat."
+        chosen = therm_logs[-1] if therm_logs else f"Last recorded CPU temperature reached {temp}°C (exceeded safe threshold)."
         return {
-            "badge": "Sensor Suhu Overheat",
+            "badge": "High Temperature",
             "badge_color": "orange",
-            "metrics": f"Suhu CPU: {temp}°C | Threshold: 75°C",
+            "metrics": f"CPU Temp: {temp}°C | Threshold: 75°C",
             "snippet": chosen,
             "last_seen_wib": last_seen_wib,
             "evidence_ts": _extract_log_timestamp(chosen) or last_seen_wib,
@@ -272,11 +271,11 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
 
     if reason_cat == "sim_error":
         sim_logs = [l for l in logs if any(k in l.lower() for k in ["sim", "cpin", "iccid"])]
-        chosen = sim_logs[-1] if sim_logs else "Kartu SIM tidak terbaca pada slot modem (CPIN error)."
+        chosen = sim_logs[-1] if sim_logs else "Last payload reported SIM missing or unreadable."
         return {
-            "badge": "SIM Card Error / Missing",
+            "badge": "SIM Not Detected",
             "badge_color": "rose",
-            "metrics": f"CSQ: {csq if csq is not None else '-'} | SIM: Error",
+            "metrics": f"CSQ: {csq if csq is not None else '-'} | SIM: Not Detected",
             "snippet": chosen,
             "last_seen_wib": last_seen_wib,
             "evidence_ts": _extract_log_timestamp(chosen) or last_seen_wib,
@@ -284,9 +283,9 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
 
     if reason_cat == "signal_loss":
         sig_logs = [l for l in logs if any(k in l.lower() for k in ["network", "signal", "csq", "aliran data", "internet", "ppp"])]
-        chosen = sig_logs[-1] if sig_logs else f"Sinyal seluler drop atau paket data terputus (CSQ: {csq if csq is not None else 0})."
+        chosen = sig_logs[-1] if sig_logs else f"Last payload reported weak cellular signal or lost internet (CSQ: {csq if csq is not None else 0})."
         return {
-            "badge": "Sinyal / Internet Seluler Putus",
+            "badge": "Signal / Internet Lost",
             "badge_color": "sky",
             "metrics": f"CSQ: {csq if csq is not None else 0} | Link: Down",
             "snippet": chosen,
@@ -295,10 +294,10 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
         }
 
     return {
-        "badge": "Silent Power Cut / Freeze",
+        "badge": "Sudden Offline",
         "badge_color": "slate",
-        "metrics": f"Suhu: {temp or '-'}°C | CSQ: {csq if csq is not None else '-'}",
-        "snippet": logs[-1] if logs else "Perangkat berhenti mengirim telemetri tanpa catatan panic log.",
+        "metrics": f"Temp: {temp or '-'}°C | CSQ: {csq if csq is not None else '-'}",
+        "snippet": logs[-1] if logs else "Device stopped reporting telemetry without a panic log.",
         "last_seen_wib": last_seen_wib,
         "evidence_ts": last_seen_wib,
     }
@@ -306,13 +305,13 @@ def extract_root_cause_evidence(status, temp, csq, nvr_st, logs, alerts, payload
 
 REASON_LABELS = {
     "agent_down": "Agent Down (Host Alive)",
-    "watchdog_relay": "Modem RF Surge / PMIC",
-    "power_battery": "Power Loss / Undervoltage",
-    "modem_usb": "Modem USB Disconnect",
-    "signal_loss": "Sinyal / Internet Putus",
-    "thermal": "Thermal Overheat",
-    "sim_error": "SIM Card Error",
-    "silent_cut": "Silent Cut / Hardware Freeze",
+    "watchdog_relay": "Watchdog Reboot",
+    "power_battery": "Power / Voltage Drop",
+    "modem_usb": "Modem USB Disconnected",
+    "signal_loss": "Signal / Internet Lost",
+    "thermal": "High Temperature",
+    "sim_error": "SIM Not Detected",
+    "silent_cut": "Sudden Offline",
 }
 
 
@@ -355,10 +354,11 @@ class FleetAnalyticsService:
                 """
                 SELECT d.id, d.name, d.location, d.hardware_model, d.property,
                        COALESCE(c.name, 'Unassigned') AS client_name,
-                       d.vpn_ip, d.ssh_port, d.host_reachable, d.last_host_seen_at
+                       d.vpn_ip, d.ssh_port, d.host_reachable, d.last_host_seen_at,
+                       d.lat, d."long"
                 FROM devices d
                 LEFT JOIN clients c ON c.id = d.client_id
-                WHERE d.deleted_at IS NULL
+                WHERE d.deleted_at IS NULL AND d.is_active = TRUE
                 """
             )
         ).fetchall()
@@ -381,6 +381,8 @@ class FleetAnalyticsService:
                 "ssh_port": int(r[7] or 22),
                 "host_reachable": r[8],
                 "last_host_seen_at": r[9],
+                "lat": float(r[10]) if r[10] is not None else None,
+                "lng": float(r[11]) if r[11] is not None else None,
             }
 
         # 2. Aggregate incident counts per device
@@ -394,6 +396,7 @@ class FleetAnalyticsService:
                        SUM(CASE WHEN metric = 'cpu_modem' THEN 1 ELSE 0 END) AS modem_cnt,
                        MAX(start_time) AS last_at
                 FROM gateway_incident_alerts
+                WHERE start_time >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '7 days'
                 GROUP BY device_id
                 """
             )
@@ -445,7 +448,7 @@ class FleetAnalyticsService:
                     ORDER BY g.recorded_at DESC
                     LIMIT 1
                 ) t ON TRUE
-                WHERE d.deleted_at IS NULL
+                WHERE d.deleted_at IS NULL AND d.is_active = TRUE
                 """
             )
         ).fetchall()
@@ -551,7 +554,7 @@ class FleetAnalyticsService:
                     FROM gateway_telemetry_history t
                     JOIN devices d ON t.device_id = d.id
                     WHERE t.recorded_at >= (NOW() AT TIME ZONE 'UTC') - (:days || ' days')::interval
-                      AND d.deleted_at IS NULL
+                      AND d.deleted_at IS NULL AND d.is_active = TRUE
                     GROUP BY bucket_time, t.device_id
                     ORDER BY bucket_time ASC
                     """
@@ -620,7 +623,10 @@ class FleetAnalyticsService:
                 providers = {"Telkomsel": 0, "Indosat": 0, "XL Axiata": 0}
 
                 for did in offline_set:
-                    cat = self._device_reasons.get(did, "silent_cut")
+                    if devs_map[did].get("vpn_ip") and devs_map[did].get("host_reachable") is True:
+                        cat = "agent_down"
+                    else:
+                        cat = self._device_reasons.get(did, "silent_cut")
                     b_type = devs_map[did]["box_type"]
                     if cat not in reasons:
                         cat = "silent_cut"
@@ -683,7 +689,7 @@ class FleetAnalyticsService:
                     FROM gateway_telemetry_history t
                     JOIN devices d ON t.device_id = d.id
                     WHERE t.recorded_at >= (NOW() AT TIME ZONE 'UTC') - (:days || ' days')::interval
-                      AND d.deleted_at IS NULL
+                      AND d.deleted_at IS NULL AND d.is_active = TRUE
                     GROUP BY bucket_time, t.device_id
                     ORDER BY bucket_time ASC
                     """
@@ -954,63 +960,63 @@ class FleetAnalyticsService:
                     if recov:
                         has_offline_history = True
                         rc = recov.get("root_cause", {})
-                        cause_msg = rc.get("message") or rc.get("code") or "Reboot / Pemulihan sistem setelah offline"
+                        cause_msg = rc.get("message") or rc.get("code") or "System recovery after offline"
                         downtime = recov.get("downtime_human", "1x")
-                        reason = f"Pulih dari Offline ({cause_msg})"
-                        reason_desc = f"Sempat offline selama {downtime} ({cause_msg}). Pulih kembali pada {recov.get('recovery_timestamp', '-')}."
+                        reason = f"Recovered from Offline ({cause_msg})"
+                        reason_desc = f"Was offline for {downtime} ({cause_msg}). Recovered at {recov.get('recovery_timestamp', '-')}."
                         reason_cat = "recovered_offline"
                         orig_logs = recov.get("original_logs_before_offline", [])
-                        log_before = orig_logs[-1] if orig_logs else "Log telemetri sebelum offline tercatat di payload."
-                        log_after = recent_logs[0] if recent_logs else "Koneksi pulih dan telemetri kembali normal."
+                        log_before = orig_logs[-1] if orig_logs else "Pre-offline telemetry recorded."
+                        log_after = recent_logs[0] if recent_logs else "Connection restored and telemetry resumed."
                         evidence_data = {
-                            "badge": "Pulih dari Offline",
+                            "badge": "Recovered",
                             "badge_color": "teal",
-                            "metrics": f"Uptime: {uptime_str} | Downtime: {downtime} | Suhu: {temp_c} | CSQ: {csq}",
-                            "snippet": f"[Sebelum Offline]: {log_before}\n[Sesudah Pulih]: {log_after}",
+                            "metrics": f"Uptime: {uptime_str} | Downtime: {downtime} | Temp: {temp_c} | CSQ: {csq}",
+                            "snippet": f"[Before Offline]: {log_before}\n[After Recovery]: {log_after}",
                             "last_seen_wib": last_log_wib,
                             "evidence_ts": _extract_log_timestamp(log_before) or recov.get("offline_timestamp"),
                         }
                         last_log_before = log_before
-                        recovery_log = f"Pulih pada {recov.get('recovery_timestamp', '-')}: {log_after}"
+                        recovery_log = f"Recovered at {recov.get('recovery_timestamp', '-')}: {log_after}"
                         recovery_wib = recov.get("recovery_timestamp", "-")
                     elif inc["total"] > 0:
                         has_offline_history = True
                         m_lbl = (
-                            "Koneksi Seluler"
+                            "Cellular"
                             if inc.get("latest_metric") == "cellular"
-                            else ("NVR / DVR" if inc.get("latest_metric") == "cpu_dvr" else "Modem USB")
+                            else ("DVR" if inc.get("latest_metric") == "cpu_dvr" else "Modem USB")
                         )
                         dur = inc.get("latest_duration", "-")
-                        reason = f"Pulih dari Offline (Riwayat: {m_lbl})"
-                        reason_desc = f"Memiliki riwayat {inc['total']}x insiden (Terakhir: {inc.get('latest_desc', '-')}, durasi {dur}). Kini online stabil."
+                        reason = f"Recovered ({m_lbl})"
+                        reason_desc = f"{inc['total']} incident(s) in 7d (Latest: {inc.get('latest_desc', '-')}, duration {dur}). Currently online."
                         reason_cat = "recovered_offline"
-                        log_after = recent_logs[-1] if recent_logs else "Telemetri dan aliran data normal."
-                        desc_ev = inc.get("latest_desc", "Gateway disconnect")
+                        log_after = recent_logs[-1] if recent_logs else "Telemetry and data flow normal."
+                        desc_ev = inc.get("latest_desc", "Device disconnect")
                         evidence_data = {
-                            "badge": f"Pulih ({m_lbl})",
+                            "badge": f"Recovered ({m_lbl})",
                             "badge_color": "teal",
-                            "metrics": f"Uptime: {uptime_str} | Insiden Lalu: {inc.get('last_incident_wib')} ({dur})",
-                            "snippet": f"[Sebelum Offline ({inc.get('last_incident_wib')})]: {desc_ev}\n[Sesudah Pulih]: {log_after}",
+                            "metrics": f"Uptime: {uptime_str} | Last Incident: {inc.get('last_incident_wib')} ({dur})",
+                            "snippet": f"[Last Incident ({inc.get('last_incident_wib')})]: {desc_ev}\n[Current]: {log_after}",
                             "last_seen_wib": last_log_wib,
                             "evidence_ts": inc.get("latest_created_wib") or inc.get("last_incident_wib"),
                         }
                         last_log_before = desc_ev
-                        recovery_log = f"Normal kembali (Uptime: {uptime_str}). {log_after}"
+                        recovery_log = f"Online (Uptime: {uptime_str}). {log_after}"
                         recovery_wib = last_log_wib
                     else:
-                        reason = "Normal (Stabil Tanpa Riwayat Insiden)"
-                        reason_desc = "Koneksi MQTT aktif terus-menerus tanpa pernah tercatat insiden atau disconnect."
+                        reason = "Normal Online"
+                        reason_desc = "Active MQTT telemetry with no recorded incidents in the last 7 days."
                         reason_cat = "online"
-                        cur_log = recent_logs[-1] if recent_logs else "Telemetri periodik terkirim normal."
+                        cur_log = recent_logs[-1] if recent_logs else "Periodic telemetry healthy."
                         evidence_data = {
-                            "badge": "Normal Aktif",
+                            "badge": "Normal",
                             "badge_color": "emerald",
-                            "metrics": f"Uptime: {uptime_str} | Suhu: {temp_c} | CSQ: {csq} | NVR: {nvr_st}",
+                            "metrics": f"Uptime: {uptime_str} | Temp: {temp_c} | CSQ: {csq} | DVR: {nvr_st}",
                             "snippet": cur_log,
                             "last_seen_wib": last_log_wib,
                             "evidence_ts": _extract_log_timestamp(cur_log) or last_log_wib,
                         }
-                        last_log_before = "Perangkat stabil tanpa pemutusan koneksi."
+                        last_log_before = "Stable connection with no disconnects."
                         recovery_log = "-"
                         recovery_wib = "-"
                 else:
@@ -1051,11 +1057,11 @@ class FleetAnalyticsService:
                         temp_c = "-"
                         csq = "-"
                         nvr_st = "-"
-                        reason = "Mati Mendadak / Belum Ada Telemetri"
-                        reason_desc = "Tidak ditemukan catatan telemetri sebelum titik waktu ini."
+                        reason = "Sudden Offline / No Telemetry"
+                        reason_desc = "No telemetry history found prior to this time bucket."
                         reason_cat = "silent_cut"
                         evidence_data = extract_root_cause_evidence("OFFLINE", None, None, None, [], [], {}, box_type, None, "silent_cut")
-                        last_log_before = "Tidak ada rekam jejak telemetri."
+                        last_log_before = "No telemetry history available."
                         last_log_wib = "-"
 
                     # 2-Layer Host Reachability Override: MQTT offline, but TCP/SSH host is alive -> Agent Down
@@ -1066,17 +1072,17 @@ class FleetAnalyticsService:
                             else last_log_wib
                         )
                         host_addr = f"{d['vpn_ip']}:{d.get('ssh_port', 22)}"
-                        reason = "Agent MQTT Down / Hilang (Host Hidup)"
+                        reason = "Agent Down (Host Alive)"
                         reason_desc = (
-                            f"Host {host_addr} masih merespon TCP/SSH (OS & internet hidup), "
-                            "namun agent NMS tidak mengirim telemetri MQTT. Dapat langsung di-remote SSH untuk restart/reinstall agent."
+                            f"Host {host_addr} responds to TCP/SSH (OS & network alive), "
+                            "but MQTT telemetry stopped. Remote SSH is available to restart the agent."
                         )
                         reason_cat = "agent_down"
                         evidence_data = {
                             "badge": "Agent Down (Host Alive)",
                             "badge_color": "amber",
                             "metrics": f"SSH Host: {host_addr} (Reachable)",
-                            "snippet": f"Host {host_addr} aktif merespon TCP/SSH, namun tidak ada telemetri MQTT. Service agent kemungkinan berhenti atau terhapus.",
+                            "snippet": f"Host {host_addr} is reachable via TCP/SSH, but MQTT telemetry stopped.",
                             "last_seen_wib": last_log_wib,
                             "evidence_ts": host_seen_wib,
                         }
@@ -1086,10 +1092,24 @@ class FleetAnalyticsService:
                         recovery_log = after_telem["first_log_line"]
                         recovery_wib = (after_telem["recorded_at"] + timedelta(hours=7)).strftime("%d %b %H:%M WIB")
                     else:
-                        recovery_log = "Belum pulih / Masih Offline hingga saat ini."
-                        recovery_wib = "Belum Recovery"
+                        recovery_log = "Still offline."
+                        recovery_wib = "Not Recovered"
 
                 coord = DEVICE_COORDS.get(d["name"], {})
+                # Prioritize real validated GPS coordinates from devices.lat / devices.long (synced from MQTT site_info)
+                db_lat = d.get("lat")
+                db_lng = d.get("lng")
+                if (
+                    db_lat is not None
+                    and db_lng is not None
+                    and -11.5 <= db_lat <= 6.5
+                    and 94.5 <= db_lng <= 141.5
+                    and not (db_lat == 0.0 and db_lng == 0.0)
+                ):
+                    final_lat, final_lng = db_lat, db_lng
+                else:
+                    final_lat = coord.get("lat", -6.2088)
+                    final_lng = coord.get("lng", 106.8456)
                 devices_detail.append(
                     {
                         "device_id": dev_id,
@@ -1097,12 +1117,12 @@ class FleetAnalyticsService:
                         "location": d["location"],
                         "client_name": d["client_name"],
                         "provider": provider,
-                        "lat": coord.get("lat", -6.2088),
-                        "lng": coord.get("lng", 106.8456),
+                        "lat": final_lat,
+                        "lng": final_lng,
                         "region": coord.get("region_matched", "INDONESIA"),
                         "hardware_model": d["hardware_model"],
                         "box_type": box_type,
-                        "box_label": "Smartbox Putih (Dusun)" if box_type == "putih" else "Smartbox Hitam (RPi)",
+                        "box_label": "SmartBox White" if box_type == "putih" else "SmartBox Black",
                         "status": status_str,
                         "has_offline_history": has_offline_history,
                         "uptime_str": uptime_str,
@@ -1152,6 +1172,7 @@ class FleetAnalyticsService:
                     SELECT id, metric, description, start_time, end_time, duration_str, status
                     FROM gateway_incident_alerts
                     WHERE device_id = :did
+                      AND start_time >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '7 days'
                     ORDER BY start_time DESC
                     LIMIT 1000
                     """
@@ -1160,9 +1181,9 @@ class FleetAnalyticsService:
             ).fetchall()
 
             metric_labels = {
-                "cellular": "Sinyal Seluler / Internet Terputus",
-                "cpu_dvr": "Koneksi NVR / CCTV Terputus",
-                "cpu_modem": "Modem Seluler CPU Error",
+                "cellular": "Cellular",
+                "cpu_dvr": "DVR",
+                "cpu_modem": "Modem USB",
             }
             incidents = []
             cell_cnt = dvr_cnt = modem_cnt = 0
@@ -1175,7 +1196,7 @@ class FleetAnalyticsService:
                 elif m == "cpu_modem":
                     modem_cnt += 1
                 st_wib = (r[3] + timedelta(hours=7)).strftime("%Y-%m-%d %H:%M WIB") if r[3] else "-"
-                end_wib = (r[4] + timedelta(hours=7)).strftime("%Y-%m-%d %H:%M WIB") if r[4] else "Masih Berlangsung"
+                end_wib = (r[4] + timedelta(hours=7)).strftime("%Y-%m-%d %H:%M WIB") if r[4] else "Ongoing"
                 incidents.append(
                     {
                         "id": str(r[0]),
@@ -1253,6 +1274,7 @@ class FleetAnalyticsService:
                         "power": payload.get("power_source", {}),
                         "cpu": payload.get("gateway_system", {}).get("cpu", {}),
                         "nvr": payload.get("nvr_surveillance", {}),
+                        "signal_csq": payload.get("cellular_sim", {}).get("signal", {}).get("csq"),
                     }
                 )
             return {
@@ -1301,6 +1323,23 @@ class FleetAnalyticsService:
             devs_map = self._filtered_device_map(client)
             all_dev_ids = set(devs_map.keys())
 
+            # Observed server hours: only count hours where the monitoring backend actually ingested telemetry
+            # (prevents server/PC downtime from being miscounted as device downtime)
+            min_fleet_devs = max(1, min(10, len(all_dev_ids) // 10))
+            obs_rows = db.execute(
+                text(
+                    """
+                    SELECT date_trunc('hour', recorded_at) AS hr
+                    FROM gateway_telemetry_history
+                    WHERE recorded_at >= :start_utc AND recorded_at <= :end_utc
+                    GROUP BY 1
+                    HAVING COUNT(DISTINCT device_id) >= :min_devs
+                    """
+                ),
+                {"start_utc": start_utc, "end_utc": end_utc, "min_devs": min_fleet_devs},
+            ).fetchall()
+            observed_hours = max(1.0, float(len(obs_rows))) if obs_rows else period_hours
+
             # Hourly presence per device in period (1 fast indexed GROUP BY query!)
             presence_rows = db.execute(
                 text(
@@ -1317,11 +1356,15 @@ class FleetAnalyticsService:
             ).fetchall()
             presence_map = {str(r[0]): (int(r[1] or 0), r[2]) for r in presence_rows}
 
-            # Incidents in period per device
+            # Incidents in period per device (with component breakdown)
             inc_rows = db.execute(
                 text(
                     """
-                    SELECT device_id, COUNT(*) AS inc_cnt
+                    SELECT device_id,
+                           COUNT(*) AS inc_cnt,
+                           SUM(CASE WHEN metric = 'cellular' THEN 1 ELSE 0 END) AS cell_cnt,
+                           SUM(CASE WHEN metric = 'cpu_dvr' THEN 1 ELSE 0 END) AS dvr_cnt,
+                           SUM(CASE WHEN metric = 'cpu_modem' THEN 1 ELSE 0 END) AS modem_cnt
                     FROM gateway_incident_alerts
                     WHERE start_time >= :start_utc AND start_time <= :end_utc
                     GROUP BY device_id
@@ -1329,11 +1372,17 @@ class FleetAnalyticsService:
                 ),
                 {"start_utc": start_utc, "end_utc": end_utc},
             ).fetchall()
-            period_inc_map = {str(r[0]): int(r[1] or 0) for r in inc_rows}
+            period_inc_map = {
+                str(r[0]): (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0), int(r[4] or 0))
+                for r in inc_rows
+            }
 
-            total_possible_hours = period_hours * len(devs_map)
+            total_possible_hours = observed_hours * len(devs_map)
             total_downtime_hours = 0.0
             total_incidents = 0
+            total_cellular_inc = 0
+            total_dvr_inc = 0
+            total_modem_inc = 0
             affected_devices = 0
 
             provider_stats: Dict[str, Dict[str, Any]] = {}
@@ -1342,35 +1391,43 @@ class FleetAnalyticsService:
             devices_list: List[Dict[str, Any]] = []
 
             now_utc = datetime.utcnow()
-            expected_hours_int = max(1.0, round(period_hours))
+            expected_hours_int = max(1.0, round(observed_hours))
 
             for did, d in devs_map.items():
                 active_hrs, last_seen = presence_map.get(did, (0, None))
-                uptime_hrs = min(period_hours, float(active_hrs))
-                downtime_hrs = max(0.0, period_hours - uptime_hrs)
-                # Avoid tiny rounding noise when device reported in all completed hours
-                if active_hrs >= int(period_hours):
-                    uptime_hrs = period_hours
+                uptime_hrs = min(observed_hours, float(active_hrs))
+                downtime_hrs = max(0.0, observed_hours - uptime_hrs)
+                # Avoid tiny rounding noise when device reported in all observed hours
+                if active_hrs >= int(observed_hours):
+                    uptime_hrs = observed_hours
                     downtime_hrs = 0.0
 
-                sla_pct = round((uptime_hrs / period_hours) * 100.0, 2) if period_hours > 0 else 100.0
+                sla_pct = round((uptime_hrs / observed_hours) * 100.0, 2) if observed_hours > 0 else 100.0
                 failure_pct = round(100.0 - sla_pct, 2)
-                inc_cnt = period_inc_map.get(did, 0)
-                if downtime_hrs > 0.5 or inc_cnt > 0:
+                inc_cnt, cell_i, dvr_i, modem_i = period_inc_map.get(did, (0, 0, 0, 0))
+                if downtime_hrs > 0.5:
                     affected_devices += 1
 
                 # MTBF & MTTR
                 eff_failures = max(inc_cnt, 1 if downtime_hrs >= 1.0 else 0)
-                mtbf_hrs = round(uptime_hrs / eff_failures, 1) if eff_failures > 0 else round(period_hours, 1)
+                mtbf_hrs = round(uptime_hrs / eff_failures, 1) if eff_failures > 0 else round(observed_hours, 1)
                 mttr_hrs = round(downtime_hrs / eff_failures, 2) if eff_failures > 0 else 0.0
 
                 is_online = bool(last_seen and (now_utc - last_seen).total_seconds() <= 900)
-                prov = self._device_operators.get(did, "Telkomsel")
-                cause_cat = self._device_reasons.get(did, "silent_cut") if (downtime_hrs > 0.5 or not is_online) else "online"
-                cause_label = REASON_LABELS.get(cause_cat, "Normal / Stabil") if cause_cat != "online" else "Normal / Stabil"
+                prov = self._device_operators.get(did, "Unknown")
+                if not is_online and d.get("vpn_ip") and d.get("host_reachable") is True:
+                    cause_cat = "agent_down"
+                elif downtime_hrs > 0.5 or not is_online:
+                    cause_cat = self._device_reasons.get(did, "silent_cut")
+                else:
+                    cause_cat = "online"
+                cause_label = REASON_LABELS.get(cause_cat, "Healthy") if cause_cat != "online" else "Healthy"
 
                 total_downtime_hours += downtime_hrs
                 total_incidents += inc_cnt
+                total_cellular_inc += cell_i
+                total_dvr_inc += dvr_i
+                total_modem_inc += modem_i
 
                 # Provider accumulation
                 ps = provider_stats.setdefault(prov, {"provider": prov, "device_count": 0, "downtime_hours": 0.0, "incidents": 0})
@@ -1475,6 +1532,7 @@ class FleetAnalyticsService:
                     "end_date": end_date,
                     "period_days": period_days,
                     "period_hours": round(period_hours, 1),
+                    "observed_hours": round(observed_hours, 1),
                     "total_devices": len(devs_map),
                     "affected_devices": affected_devices,
                     "total_device_hours": round(total_possible_hours, 1),
@@ -1483,6 +1541,9 @@ class FleetAnalyticsService:
                     "sla_pct": overall_sla,
                     "failure_rate_pct": overall_failure,
                     "total_incidents": total_incidents,
+                    "cellular_incidents": total_cellular_inc,
+                    "dvr_incidents": total_dvr_inc,
+                    "modem_incidents": total_modem_inc,
                     "mtbf_hours": overall_mtbf,
                     "mttr_hours": overall_mttr,
                 },

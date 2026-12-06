@@ -184,6 +184,8 @@ class CellularEventItem(BaseModel):
     event_type: Optional[str] = "activity"
     type: Optional[str] = None
     epoch: Optional[float] = None
+    evidence: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class CellularGatewayDetailData(BaseModel):

@@ -2002,6 +2002,7 @@ class CellularService:
                         "title": raw_title,
                         "time": ev_time,
                         "status": "error" if ev.get("status") == "Active" else "warning",
+                        "is_active": ev.get("status") == "Active",
                         "duration": ev.get("duration", "-"),
                         "category": ev.get("category", "CELLULAR"),
                         "event_type": "incident",
@@ -2012,10 +2013,11 @@ class CellularService:
             logger.debug(f"Could not extract trouble events for {dev_id}: {e}")
 
         # 1 Pintu: Events strictly sourced from sla_calculator_service (raw terminal logs belong in System Logs tab)
+        # Deduplicate by normalized title + date so identical events with 1-min timestamp jitter never repeat
         seen_events = set()
         deduped_events = []
         for ev in real_events:
-            norm_key = (re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower()), str(ev.get("time", ""))[:16])
+            norm_key = (re.sub(r"[^a-zA-Z0-9]", "", ev["title"].lower()), int(float(ev.get("epoch") or 0) // 300))
             if norm_key in seen_events:
                 continue
             seen_events.add(norm_key)
@@ -2164,6 +2166,7 @@ class CellularService:
         active_port = detail.get("cpu_modem", {}).get("port", "/dev/ttyUSB3")
 
         evidence_items = []
+        g_live = self._live_gateways.get(dev_id, {})
         if is_offline:
             evidence_badge = "OFFLINE_TOTAL"
             last_seen = g_live.get("last_seen_epoch") or payload_epoch
@@ -2405,8 +2408,20 @@ class CellularService:
             c_sim_low = str(c_item.get("sim_status") or "").strip().lower()
             c_sim_ok = any(k in c_sim_low for k in ("ready", "aktif", "active", "inserted"))
             c_rsrp = c_item.get("signal_rsrp")
-            if isinstance(c_rsrp, (int, float)) and c_modem_ok and c_sim_ok:
-                ri = int(round(c_rsrp))
+            c_rsrp_num = None
+            if isinstance(c_rsrp, (int, float)):
+                c_rsrp_num = float(c_rsrp)
+            elif isinstance(c_rsrp, str):
+                rm = re.search(r"-?\d+(?:\.\d+)?", c_rsrp)
+                if rm:
+                    try:
+                        c_rsrp_num = float(rm.group(0))
+                    except ValueError:
+                        c_rsrp_num = None
+            if c_rsrp_num is None and isinstance(detail.get("signal_strength", {}).get("rsrp"), (int, float)):
+                c_rsrp_num = float(detail["signal_strength"]["rsrp"])
+            if c_rsrp_num is not None and -140 <= c_rsrp_num <= -30 and c_modem_ok and c_sim_ok:
+                ri = int(round(c_rsrp_num))
                 ql, qt = (
                     ("Excellent", "ok") if ri >= -85
                     else ("Good", "ok") if ri >= -95
@@ -2472,6 +2487,56 @@ class CellularService:
             "quota_info": net_sim_d.get("quota_info"),
         }
 
+        # Filter Events to Today (WIB) + Active incidents, then attach factual cause-matched & DB snapshot evidence
+        from app.services.event_evidence_helper import filter_today_and_active_events, attach_db_snapshot_evidence
+        today_wib_iso = now_wib.strftime("%Y-%m-%d")
+        detail["events"] = filter_today_and_active_events(
+            detail.get("events") or [],
+            today_wib_iso,
+            has_active_issue=(not is_online_now or bool(detail.get("cellular_issue"))),
+        )
+        ev_list = detail["events"]
+        logs_list = detail.get("recent_logs") or []
+        c_lbl = str(detail.get("condition_label") or "")
+        for idx_ev, ev in enumerate(ev_list):
+            if ev.get("evidence"):
+                continue
+            t_low = str(ev.get("title") or "").lower()
+            ev_min = str(ev.get("time") or "")[:16]
+            if idx_ev == 0:
+                if "agent down" in c_lbl.lower() and "offline" in t_low:
+                    vpn_s = detail.get("vpn_ip") or "-"
+                    ev["evidence"] = f"VPN SSH ({vpn_s}) reachable • Only MQTT agent stopped since {detail.get('last_seen_wib') or ev.get('time')}"
+                elif not is_online_now and "offline" in t_low:
+                    if c_lbl in ("Last Cellular Normal",):
+                        prov_s = c_item.get("provider") or "-"
+                        sig_s = snap_rsrp_str or "-"
+                        ev["evidence"] = f"Stopped abruptly — last payload was normal (Provider: {prov_s}, Signal: {sig_s}, Modem: {c_item.get('cpu_modem')}, SIM: {c_item.get('sim_status')})"
+                    else:
+                        ev["evidence"] = f"Last payload before offline: {c_lbl} ({detail.get('condition_desc') or '-'})"
+                elif "modem" in t_low and c_item.get("cpu_modem") != "Connected":
+                    ports_cnt = len(raw_modem.get("serial_ports") or [])
+                    lv = detail.get("last_valid_cellular") or {}
+                    lv_txt = f" • Last valid: {lv.get('rsrp')} dBm ({lv.get('provider')}) at {lv.get('time_wib')}" if lv.get("rsrp") else ""
+                    ev["evidence"] = f"USB modem port disconnected (serial_ports: {ports_cnt}, port: {cpu_mod_d.get('port') or '/dev/ttyUSB3'}){lv_txt}"
+                elif "sim" in t_low and "ready" not in str(c_item.get("sim_status") or "").lower():
+                    lv = detail.get("last_valid_cellular") or {}
+                    lv_txt = f" • Last SIM: {lv.get('provider')} at {lv.get('time_wib')}" if lv.get("provider") else ""
+                    ev["evidence"] = f"Modem connected, SIM card unreadable (sim_inserted: false){lv_txt}"
+                elif ("internet" in t_low or "cellular network" in t_low or "csq" in t_low) and c_item.get("data_status") == "No Internet":
+                    dt_raw = raw_cel.get("data_traffic") or {}
+                    loss_v = dt_raw.get("packet_loss_pct")
+                    ip_v = dt_raw.get("cellular_ip") or raw_ifaces.get("ppp0") or "N/A"
+                    reason_v = c_item.get("no_internet_reason") or "ping_timeout"
+                    ev["evidence"] = f"Reason: {reason_v} • SIM IP: {ip_v} • Packet Loss: {loss_v if loss_v is not None else '-'}% • Signal: {snap_rsrp_str or '-'}"
+            if not ev.get("evidence") and ev_min:
+                for lg in logs_list:
+                    msg_l = str(lg.get("message") or "")
+                    if ev_min in msg_l and ("[WARN" in msg_l or "[ERR" in msg_l or "[ALERT" in msg_l or "TERPUTUS" in msg_l):
+                        ev["evidence"] = msg_l[:180]
+                        break
+
+        attach_db_snapshot_evidence(ev_list, target_uuid, "cellular", now_wib)
         return detail
 
     def get_gateway_detail(self, gateway_id: str) -> Dict[str, Any]:

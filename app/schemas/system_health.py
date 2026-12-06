@@ -133,6 +133,8 @@ class SystemHealthEventItem(BaseModel):
     duration: Optional[str] = None
     category: Optional[str] = None
     epoch: Optional[float] = None
+    evidence: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class GatewayDetailData(BaseModel):

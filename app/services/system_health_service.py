@@ -168,10 +168,6 @@ def build_factual_condition(
             label = "No Data Received"
             desc = "No telemetry payload has been received yet"
             severity = "neutral"
-        elif layer_st == "AGENT_DOWN":
-            label = "Agent Down (Host Alive)"
-            desc = "Host responds to SSH probe, but MQTT telemetry stopped"
-            severity = "warning"
         elif scope == "dvr":
             if nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
                 label = "Last DVR Disconnected"
@@ -181,6 +177,10 @@ def build_factual_condition(
                 label = "Last DVR Normal"
                 desc = f"DVR & cameras were normal in the last payload; device offline for {dur_str}"
                 severity = "neutral"
+        elif layer_st == "AGENT_DOWN":
+            label = "Agent Down (Host Alive)"
+            desc = "Host responds to SSH probe, but MQTT telemetry stopped"
+            severity = "warning"
         elif scope == "cellular":
             r_low = raw_reason.lower()
             if raw_cat == "sim_error" or "sim" in r_low:
@@ -192,7 +192,7 @@ def build_factual_condition(
                 desc = "Last payload reported USB modem communication lost"
                 severity = "critical"
             elif "paket data" in r_low or "internet" in r_low:
-                label = "Cellular Data / Internet Lost"
+                label = "Last No Internet"
                 desc = "Signal & SIM active, but cellular internet data flow failed"
                 severity = "warning"
             elif raw_cat == "signal_loss" or "sinyal" in r_low:
@@ -2136,6 +2136,17 @@ class SystemHealthService:
         detail["condition_label"] = cond["condition_label"]
         detail["condition_desc"] = cond["condition_desc"]
         detail["condition_severity"] = cond["condition_severity"]
+        if not is_online_now and cond.get("condition_label") == "Agent Down (Host Alive)":
+            vpn_ip_val = detail.get("vpn_ip")
+            vpn_suffix = f" ({vpn_ip_val})" if vpn_ip_val and vpn_ip_val not in ("-", "N/A") else ""
+            for ev in detail.get("events", []):
+                if ev.get("id") == "evt-offline-active":
+                    ev["title"] = (
+                        f"Agent Down (Host Alive): MQTT telemetry stopped since {ev.get('time', '-')} "
+                        f"— Host still reachable via VPN{vpn_suffix}"
+                    )
+                    ev["status"] = "warning"
+                    break
         detail["hardware_issue"] = cond["hardware_issue"]
         detail["offline_duration"] = cond["offline_duration"]
         detail["last_seen_wib"] = cond["last_seen_wib"]
@@ -2166,6 +2177,54 @@ class SystemHealthService:
             "battery_percent": t_item.get("battery_percent"),
             "voltage": t_item.get("voltage"),
         }
+
+        # Attach factual, cause-matched evidence to System Health events
+        ev_list = detail.get("events") or []
+        logs_list = detail.get("recent_logs") or []
+        snap_hw = detail["last_hardware_snapshot"]
+        c_lbl = str(detail.get("condition_label") or "")
+        hw_parts = []
+        if snap_hw.get("cpu_percent") is not None:
+            hw_parts.append(f"CPU: {snap_hw['cpu_percent']}%")
+        if snap_hw.get("temp_c") is not None:
+            hw_parts.append(f"Temp: {snap_hw['temp_c']}°C")
+        if snap_hw.get("ram_percent") is not None:
+            hw_parts.append(f"RAM: {snap_hw['ram_percent']}%")
+        hw_parts.append(f"Power: {snap_hw.get('power_status') or 'Normal'}")
+        hw_summary = ", ".join(hw_parts)
+
+        for idx_ev, ev in enumerate(ev_list):
+            if ev.get("evidence"):
+                continue
+            t_low = str(ev.get("title") or "").lower()
+            ev_min = str(ev.get("time") or "")[:16]
+            if idx_ev == 0:
+                if "agent down" in t_low:
+                    vpn_s = detail.get("vpn_ip") or "-"
+                    ev["evidence"] = f"VPN SSH ({vpn_s}) responds to probe, only MQTT agent stopped • Last payload: {hw_summary}"
+                elif "offline" in t_low and not is_online_now:
+                    if c_lbl in ("Sudden Offline", "Connection Lost", "Device Offline"):
+                        ev["evidence"] = f"Telemetry stopped abruptly — last payload was normal ({hw_summary}) → suspected sudden power/network cut"
+                    else:
+                        ev["evidence"] = f"Last payload before offline showed {c_lbl} ({hw_summary})"
+                elif "voltage" in t_low or "brownout" in t_low or "power" in t_low or "battery" in t_low:
+                    bp = snap_hw.get("battery_percent")
+                    bp_txt = f" • Battery: {bp}%" if bp is not None else ""
+                    ev["evidence"] = f"Power status: {snap_hw.get('power_status') or '-'}{bp_txt} • {hw_summary}"
+                elif "temp" in t_low or "overheat" in t_low or "cpu" in t_low:
+                    ev["evidence"] = f"Sensor reading: {hw_summary}"
+                elif "flash" in t_low or "disk" in t_low or "storage" in t_low or "sd" in t_low:
+                    ev["evidence"] = f"Disk /: {snap_hw.get('disk_percent')}% • Flash health: {snap_hw.get('storage_health_percent')}% ({snap_hw.get('storage_health')})"
+            if not ev.get("evidence") and ev_min:
+                for lg in logs_list:
+                    msg_l = str(lg.get("message") or "")
+                    if ev_min in msg_l and ("[WARN" in msg_l or "[ERR" in msg_l or "[ALERT" in msg_l or "Undervoltage" in msg_l):
+                        ev["evidence"] = msg_l[:180]
+                        break
+
+        from app.services.event_evidence_helper import attach_db_snapshot_evidence
+        sh_uuid = detail.get("device_uuid") or g_live.get("device_uuid")
+        attach_db_snapshot_evidence(ev_list, sh_uuid, "system", now_wib)
         return detail
 
     def get_gateway_detail(self, gateway_id: str) -> Dict[str, Any]:
