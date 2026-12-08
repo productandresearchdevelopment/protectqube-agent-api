@@ -583,7 +583,7 @@ class DVRService:
                     "used_tb": used_tb,
                     "total_tb": total_tb,
                     "percent": storage_pct,
-                    "retention_days": (30 if storage_pct < 85 else 14) if storage_pct is not None else 0,
+                    "retention_days": 0,
                     "sparkline": [max(5, storage_pct - 3), max(5, storage_pct - 2), storage_pct - 1, storage_pct] if storage_pct is not None else [0, 0, 0, 0],
                 },
                 "dvr_health": {
@@ -1640,12 +1640,20 @@ class DVRService:
         # A. Trouble events calculated from GatewayIncidentAlert & SLA for today
         try:
             from app.services.sla_calculator_service import sla_calculator_service
-            sla = sla_calculator_service.calculate_device_sla(dev_id, live_payload=raw_payload)
+            sla = sla_calculator_service.calculate_device_sla(
+                dev_id,
+                live_payload=raw_payload,
+                exclude_device_offline=True,
+            )
             for idx, ev in enumerate(sla.get("trouble_events", []), 1):
                 metric = (ev.get("metric") or "").lower()
                 cat = (ev.get("category") or "").lower()
                 desc = (ev.get("description") or ev.get("title") or "").lower()
-                if "offline" in desc or "telemetry disconnected" in desc:
+                if any(tok in desc for tok in ("device offline", "gateway offline", "telemetry disconnected", "telemetry stopped")):
+                    continue
+                if any(tok in desc for tok in ("hdd_full", "storage full", "storage error / harddisk")):
+                    continue
+                if any(tok in metric or tok in cat for tok in ("cellular", "modem", "sim")):
                     continue
                 if (
                     "dvr" in metric
@@ -1654,6 +1662,7 @@ class DVRService:
                     or "record" in metric
                     or "dvr" in cat
                     or "nvr" in cat
+                    or "cctv" in cat
                 ):
                     raw_title = ev.get("title") or ev.get("description") or "NVR System Incident Alert"
                     ev_title = self._translate_log_to_en(raw_title)
@@ -1796,13 +1805,20 @@ class DVRService:
                 continue
             t_low = str(ev.get("title") or "").lower()
             ev_min = str(ev.get("time") or "")[:16]
-            if idx_ev == 0:
+            if idx_ev == 0 or ev.get("is_active"):
                 if "communication lost" in t_low or "disconnected" in t_low:
                     ev["evidence"] = f"NVR IP: {detail.get('ip_address') or '-'} • Model: {detail.get('dvr_model') or 'NVR'} • LAN/ISAPI unreachable (0/{len(cams_d)} cameras reachable)"
                 elif "recording" in t_low:
-                    rec_cams = [c.get("name") or f"CAM {c.get('id')}" for c in cams_d if not c.get("is_recording")]
-                    cam_txt = ", ".join(rec_cams[:4]) if rec_cams else "all channels"
-                    ev["evidence"] = f"DVR Connected ({detail.get('ip_address') or '-'}) • Not recording: {cam_txt} • HDD: {hdd_d.get('hdd_status') or 'N/A'} ({stor_d.get('percent', '-')}%)"
+                    cam_id_m = re.search(r"camera\s*#?\s*0*(\d+)", t_low)
+                    if cam_id_m:
+                        cid_s = cam_id_m.group(1)
+                        matched_cam = next((c for c in cams_d if str(c.get("channel") or c.get("id")) == cid_s), None)
+                        c_name = (matched_cam.get("name") if matched_cam else None) or f"Camera #{cid_s}"
+                        ev["evidence"] = f"DVR Connected ({detail.get('ip_address') or '-'}) • CH {cid_s} ({c_name}) not writing to HDD since {ev.get('time') or '-'} WIB • HDD: {hdd_d.get('hdd_status') or 'N/A'} ({stor_d.get('percent', '-')}%)"
+                    else:
+                        rec_cams = [c.get("name") or f"CAM {c.get('id')}" for c in cams_d if not c.get("is_recording")]
+                        cam_txt = ", ".join(rec_cams[:4]) if rec_cams else "all channels"
+                        ev["evidence"] = f"DVR Connected ({detail.get('ip_address') or '-'}) • Not recording: {cam_txt} • HDD: {hdd_d.get('hdd_status') or 'N/A'} ({stor_d.get('percent', '-')}%)"
                 elif "camera" in t_low or "no video" in t_low:
                     off_cams = [c.get("name") or f"CAM {c.get('id')}" for c in cams_d if not c.get("is_online")]
                     cam_txt = ", ".join(off_cams[:4]) if off_cams else "channel offline"

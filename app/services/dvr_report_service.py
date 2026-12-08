@@ -85,7 +85,8 @@ class DVRReportService:
         else:
             nvr_reachable = nvr.get("connected", False) or nvr.get("nvr_reachable", False) or (nvr.get("status") in ["GOOD", "WARNING", "OK"])
         dev_info = nvr.get("device_info", {})
-        dvr_model = dev_info.get("model") or ("Hikvision DS-7204HUHI-K2" if nvr_reachable else "NVR Offline")
+        raw_dvr_model = str(dev_info.get("model") or "").strip()
+        dvr_model = raw_dvr_model if raw_dvr_model and raw_dvr_model.upper() not in ("N/A", "NONE") else ("-" if nvr_reachable else "NVR Offline")
 
         dev_prop = nms_payload.get("property") or self._device_properties.get(device_id) or {}
         if nms_payload.get("property"):
@@ -169,9 +170,9 @@ class DVRReportService:
                 used_tb = round(used_mb / (1024 * 1024), 2)
                 avg_str = f"{used_tb} TB" if used_tb >= 1 else f"{round(used_mb / 1024, 1)} GB"
             elif nvr_reachable:
-                cap_str = "3.64 TB"
-                used_pct = 92
-                avg_str = "3.34 TB"
+                cap_str = "-"
+                used_pct = None
+                avg_str = "-"
             else:
                 cap_str = "0 GB"
                 used_pct = 0
@@ -239,11 +240,11 @@ class DVRReportService:
             daily_breakdown = []
             daily_summary = None
         elif compute_sla:
-            sla = sla_calculator_service.calculate_device_sla(device_id, live_payload=nms_payload)
+            sla = sla_calculator_service.calculate_device_sla(device_id, live_payload=nms_payload, exclude_device_offline=True)
             up_str = sla.get("cpu_dvr_uptime_str") or sla["gateway_uptime_str"]
             off_str = sla.get("cpu_dvr_offline_str") or sla["gateway_offline_str"]
             sr = sla.get("cpu_dvr_success_rate", sla["gateway_sla_pct"])
-            resp_ms = 42 if nvr_reachable else 0
+            resp_ms = 0
             rec_up_str = sla["dvr_uptime_str"]
             rec_off_str = sla["dvr_offline_str"]
             rec_sr = float(sla.get("dvr_sla_pct", 100.0))
@@ -257,18 +258,18 @@ class DVRReportService:
             daily_breakdown = sla.get("daily_breakdown", [])
             daily_summary = sla.get("daily_summary")
         else:
-            up_str = "744h 00m"
-            off_str = "0h 00m"
+            up_str = "0m"
+            off_str = "0m"
             sr = 100.0
-            resp_ms = 42 if nvr_reachable else 0
-            rec_up_str = "744h 00m"
-            rec_off_str = "0h 00m"
+            resp_ms = 0
+            rec_up_str = "0m"
+            rec_off_str = "0m"
             rec_sr = 100.0
             cam_sr = round(min(100.0, (online_cam / max(1, total_cam)) * 100.0), 1) if total_cam > 0 else 100.0
             combined_sla = round(min(100.0, (sr + cam_sr + rec_sr) / 3.0), 1)
             dvr_events = []
             events_count = 0
-            period_hours_str = "744.0 Hours"
+            period_hours_str = "-"
             timeline_tracks = []
             cpu_trend = []
             daily_breakdown = []
@@ -381,27 +382,85 @@ class DVRReportService:
             rows.append(item)
         return rows
 
+    @staticmethod
+    def _clean_nvr_error_en(raw_msg: Optional[str]) -> str:
+        """Converts raw SmartBox NVR/LAN error strings into concise, clean English."""
+        s = str(raw_msg or "").strip()
+        if not s:
+            return "Port 80 ISAPI timeout"
+        ip_m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?)", s)
+        host_part = f" ({ip_m.group(1)})" if ip_m else ""
+        low = s.lower()
+        if "timeout" in low or "timed out" in low:
+            return f"NVR connection timeout{host_part}"
+        if "ditolak" in low or "refused" in low or "tidak terjangkau" in low or "unreachable" in low:
+            return f"NVR connection refused / host unreachable{host_part}"
+        if "ethernet" in low or "lan" in low or "kabel" in low:
+            return "Ethernet LAN link down / disconnected"
+        if "gagal konek" in low or "httpconnectionpool" in low or "max retries" in low:
+            return f"NVR unreachable on LAN{host_part}"
+        if "terputus" in low or "lepas" in low:
+            return f"NVR link disconnected{host_part}"
+        return s[:120]
+
+    @staticmethod
+    def _parse_duration_mins(val: Optional[str]) -> Optional[float]:
+        if not val:
+            return None
+        s = str(val).strip().lower()
+        if s in ("-", "n/a", "none", ""):
+            return None
+        m = re.match(r"^(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?$", s)
+        if not m or not any(m.groups()):
+            return None
+        days = int(m.group(1) or 0)
+        hours = int(m.group(2) or 0)
+        mins = int(m.group(3) or 0)
+        return float(days * 1440 + hours * 60 + mins)
+
     def get_report(
         self,
         search: Optional[str] = None,
         gateway_type: Optional[str] = None,
         dvr_brand: Optional[str] = None,
         location: Optional[str] = None,
+        client: Optional[str] = None,
         date_range: Optional[str] = None,
         page: int = 1,
         page_size: int = 10,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Filter & paginate 100% real fleet records for DVR Report with live SLA calculation"""
+        """Filter, sort & paginate 100% real fleet records for DVR Report (strictly excluding Device Offline)."""
         from app.services.sla_calculator_service import sla_calculator_service
+        from app.services.sla_report_service import sla_report_service
+
+        # Collect distinct client options across entire fleet
+        all_clients_set = set()
+        for gid_k, g_v in self._live_gateways.items():
+            c_val = (
+                sla_report_service._live_gateways.get(gid_k, {}).get("customer")
+                or g_v["report_item"].get("customer")
+                or g_v.get("raw_payload", {}).get("customer")
+            )
+            if c_val and str(c_val).strip() not in ("", "-", "N/A"):
+                all_clients_set.add(str(c_val).strip())
+        client_options = sorted(all_clients_set)
 
         # 1. Fast in-memory filtering first
         filtered = []
-        for g in self._live_gateways.values():
+        for gid_k, g in self._live_gateways.items():
             item = g["report_item"]
+            resolved_cust = (
+                sla_report_service._live_gateways.get(gid_k, {}).get("customer")
+                or item.get("customer")
+                or g.get("raw_payload", {}).get("customer")
+                or "-"
+            )
 
             if search:
                 q = search.lower().strip()
-                if not (q in item["id"].lower() or q in item["location"].lower() or q in item.get("dvr_model", "").lower()):
+                if not (q in item["id"].lower() or q in item["location"].lower() or q in item.get("dvr_model", "").lower() or q in str(resolved_cust).lower()):
                     continue
 
             if gateway_type and gateway_type not in ["Semua Tipe", "All", "All Types", "Semua"]:
@@ -416,7 +475,11 @@ class DVRReportService:
                 if location.lower() not in item.get("location", "").lower():
                     continue
 
-            filtered.append(g)
+            if client and client not in ["Semua Client", "All", "All Clients", "Semua"]:
+                if str(resolved_cust).strip().lower() != client.strip().lower():
+                    continue
+
+            filtered.append((gid_k, g, resolved_cust))
 
         total_items = len(filtered)
         total_pages = max(1, (total_items + page_size - 1) // page_size)
@@ -424,18 +487,34 @@ class DVRReportService:
         start_idx = (page - 1) * page_size
         end_idx = min(start_idx + page_size, total_items)
 
-        sliced_gateways = filtered[start_idx:end_idx]
-
-        # 1. Batch preload alerts for all devices on this page in ONE single SQL query
-        page_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["report_item"].get("id") for g in sliced_gateways]
         req_dr = date_range or get_default_period_str()
-        preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(page_dev_ids, date_range_str=req_dr)
+        valid_sort_cols = {
+            "location",
+            "cpu_dvr_uptime",
+            "cpu_dvr_offline",
+            "cpu_dvr_success_rate",
+            "kamera_total",
+            "kamera_online",
+            "kamera_offline",
+            "kamera_success_rate",
+            "rec_uptime",
+            "rec_tidak_merekam",
+            "rec_success_rate",
+            "sla",
+        }
+        use_sort = bool(sort_by and sort_by in valid_sort_cols)
+        target_slice = filtered if use_sort else filtered[start_idx:end_idx]
 
-        # 2. Calculate authentic SLA ONLY for the active page slice (fast in-memory, no N+1 history queries)
-        items_slice = []
-        for idx, g in enumerate(sliced_gateways, start=start_idx + 1):
+        # Batch preload alerts for target devices in ONE single SQL query
+        target_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["report_item"].get("id") for _, g, _ in target_slice]
+        preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(target_dev_ids, date_range_str=req_dr)
+
+        # Calculate authentic DVR SLA (exclude_device_offline=True)
+        computed_items = []
+        for idx, (gid_k, g, resolved_cust) in enumerate(target_slice, start=1 if use_sort else start_idx + 1):
             item = dict(g["report_item"])
             item["no"] = idx
+            item["customer"] = resolved_cust or "-"
             dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
             sla = sla_calculator_service.calculate_device_sla(
                 device_id=dev_id,
@@ -443,6 +522,7 @@ class DVRReportService:
                 date_range_str=req_dr,
                 skip_history_rows=True,
                 preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                exclude_device_offline=True,
             )
             cpu_sr = float(sla.get("cpu_dvr_success_rate", sla.get("gateway_sla_pct", 100.0)))
             rec_sr = float(sla.get("dvr_sla_pct", 100.0))
@@ -454,24 +534,47 @@ class DVRReportService:
             item["cpu_dvr_uptime"] = sla.get("cpu_dvr_uptime_str", sla.get("gateway_uptime_str", "0m"))
             item["cpu_dvr_offline"] = sla.get("cpu_dvr_offline_str", sla.get("gateway_offline_str", "0m"))
             item["cpu_dvr_success_rate"] = cpu_sr
+            item["kamera_success_rate"] = cam_sr
             item["rec_uptime"] = sla.get("dvr_uptime_str", "0m")
             item["rec_tidak_merekam"] = sla.get("dvr_offline_str", "0m")
             item["rec_success_rate"] = rec_sr
             item["sla"] = combined_sla
-            item["jumlah_event"] = len([ev for ev in sla.get("trouble_events", []) if ev.get("metric") in ["cpu_dvr", "recording", "camera"] or "dvr" in str(ev.get("category", "")).lower() or "cctv" in str(ev.get("category", "")).lower()])
-            try:
-                from app.services.sla_report_service import sla_report_service
-                s_cust = sla_report_service._live_gateways.get(dev_id, {}).get("customer")
-                if s_cust and s_cust != "-":
-                    item["customer"] = s_cust
-                elif not item.get("customer") or item.get("customer") == "-":
-                    item["customer"] = g.get("raw_payload", {}).get("customer") or "-"
-            except Exception:
-                pass
-            items_slice.append(item)
+            item["jumlah_event"] = len([
+                ev for ev in sla.get("trouble_events", [])
+                if ev.get("metric") in ["cpu_dvr", "recording", "camera"]
+                or "dvr" in str(ev.get("category", "")).lower()
+                or "cctv" in str(ev.get("category", "")).lower()
+            ])
+            computed_items.append(item)
+
+        if use_sort:
+            reverse = str(sort_dir or "asc").lower() == "desc"
+
+            def _sort_val(row: Dict[str, Any]):
+                if sort_by == "location":
+                    return (str(row.get("location") or "").lower(),)
+                if sort_by in ("cpu_dvr_uptime", "cpu_dvr_offline", "rec_uptime", "rec_tidak_merekam"):
+                    return self._parse_duration_mins(row.get(sort_by))
+                v = row.get(sort_by)
+                return float(v) if v is not None else None
+
+            if sort_by == "location":
+                computed_items.sort(key=lambda r: str(r.get("location") or "").lower(), reverse=reverse)
+            else:
+                non_null = [r for r in computed_items if _sort_val(r) is not None]
+                nulls = [r for r in computed_items if _sort_val(r) is None]
+                non_null.sort(key=_sort_val, reverse=reverse)
+                computed_items = non_null + nulls
+
+            items_slice = computed_items[start_idx:end_idx]
+            for i_s, r in enumerate(items_slice, start=start_idx + 1):
+                r["no"] = i_s
+        else:
+            items_slice = computed_items
 
         return {
             "gateways": items_slice,
+            "client_options": client_options,
             "pagination": {
                 "total_items": total_items,
                 "total_pages": total_pages,
@@ -488,70 +591,47 @@ class DVRReportService:
         gateway_type: Optional[str] = None,
         dvr_brand: Optional[str] = None,
         location: Optional[str] = None,
+        client: Optional[str] = None,
         date_range: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = None,
     ) -> str:
-        """Export DVR report data to CSV string format"""
+        """Export DVR report data to CSV string format (without DVR Storage columns)."""
         data = self.get_report(
             search=search,
             gateway_type=gateway_type,
             dvr_brand=dvr_brand,
             location=location,
+            client=client,
             date_range=date_range,
             page=1,
             page_size=2000,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
         )
 
         output = io.StringIO()
         writer = csv.writer(output)
-        
         writer.writerow([
-            "No",
-            "Gateway ID",
-            "Location",
-            "Type",
-            "DVR/NVR",
-            "CPU-DVR Uptime",
-            "CPU-DVR Offline",
-            "CPU-DVR Success Rate (%)",
-            "CPU-DVR Avg Resp (ms)",
-            "Total Cameras",
-            "Online Cameras",
-            "Camera Loss",
-            "Camera Success Rate (%)",
-            "Record",
-            "Not Record",
-            "Recording Success Rate (%)",
-            "Storage Capacity",
-            "Storage Used (%)",
-            "Storage Retention",
-            "SLA (%)",
+            "No", "Device ID", "Location", "Client", "Type",
+            "CPU-DVR Uptime", "CPU-DVR Downtime", "CPU-DVR Success Rate (%)",
+            "Record", "Not Record", "Recording Success Rate (%)",
+            "Total Cameras", "Online Cameras", "Camera Loss", "Camera Success Rate (%)",
+            "UPTIME (%)",
         ])
 
         for g in data["gateways"]:
+            raw_t = str(g.get("type") or "-")
+            t_lbl = "SmartBox Black" if "hitam" in raw_t.lower() else ("SmartBox White" if "putih" in raw_t.lower() else raw_t)
             cam_tot = g["kamera_total"]
             cam_on = g["kamera_online"]
             cam_loss = g["kamera_offline"]
             cam_sr = round((cam_on / max(1, cam_tot)) * 100.0, 1) if cam_tot > 0 else 100.0
             writer.writerow([
-                g["no"],
-                g["id"],
-                g["location"],
-                g["type"],
-                g["dvr_model"],
-                g["cpu_dvr_uptime"],
-                g["cpu_dvr_offline"],
-                g["cpu_dvr_success_rate"],
-                g["cpu_dvr_avg_resp_ms"],
-                cam_tot,
-                cam_on,
-                cam_loss,
-                cam_sr,
-                g["rec_uptime"],
-                g["rec_tidak_merekam"],
-                g.get("rec_success_rate", 100.0),
-                g["storage_kapasitas"],
-                g["storage_terpakai_pct"],
-                g["storage_rata_rata"],
+                g["no"], g["id"], g["location"], g.get("customer", "-"), t_lbl,
+                g["cpu_dvr_uptime"], g["cpu_dvr_offline"], g["cpu_dvr_success_rate"],
+                g["rec_uptime"], g["rec_tidak_merekam"], g.get("rec_success_rate", 100.0),
+                cam_tot, cam_on, cam_loss, cam_sr,
                 g.get("sla", 100.0),
             ])
 
@@ -564,7 +644,10 @@ class DVRReportService:
         status: Optional[str] = None,
         dvr_brand: Optional[str] = None,
         location: Optional[str] = None,
+        client: Optional[str] = None,
         date_range: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = None,
     ) -> io.BytesIO:
         """Export real DVR report data to Excel (.xlsx) format"""
         from app.utils.export.excel_helper import build_dvr_report_excel
@@ -574,9 +657,12 @@ class DVRReportService:
             gateway_type=gateway_type,
             dvr_brand=brand,
             location=location,
+            client=client,
             date_range=date_range,
             page=1,
             page_size=5000,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
         )
         return build_dvr_report_excel(
             gateways=report.get("gateways", []),
@@ -607,6 +693,13 @@ class DVRReportService:
             g_uuid = str(data.get("device_uuid") or data.get("detail", {}).get("device_uuid") or "").lower()
             if gid.lower() == target_id_low or (g_uuid and g_uuid == target_id_low):
                 detail = dict(data["detail"])
+                from app.services.sla_report_service import sla_report_service
+                detail["customer"] = (
+                    sla_report_service._live_gateways.get(gid, {}).get("customer")
+                    or data.get("report_item", {}).get("customer")
+                    or data.get("raw_payload", {}).get("customer")
+                    or "-"
+                )
                 raw_payload = data.get("raw_payload", {})
                 nvr = raw_payload.get("nvr_surveillance", {})
                 cameras_info = nvr.get("cameras", {})
@@ -631,14 +724,15 @@ class DVRReportService:
                 selected_cams = dev_prop.get("selected_cameras")
                 total_cams_prop = dev_prop.get("total_cameras")
 
-                is_cpu_dvr_down = detail.get("cpu_dvr_status") in ("Not Connected", "No Response", "Terputus") or detail.get("status") == "Offline"
+                is_gw_offline = detail.get("status") == "Offline"
+                is_cpu_dvr_down = (not is_gw_offline) and detail.get("cpu_dvr_status") in ("Not Connected", "No Response", "Terputus")
                 try:
                     from app.services.dvr_service import dvr_service
                     dvr_d = dvr_service.get_gateway_detail(gid)
                     if dvr_d:
                         if dvr_d.get("cpu_dvr", {}).get("status"):
                             detail["cpu_dvr_status"] = dvr_d["cpu_dvr"]["status"]
-                        is_cpu_dvr_down = detail.get("cpu_dvr_status") in ("Not Connected", "No Response", "Terputus") or detail.get("status") == "Offline"
+                        is_cpu_dvr_down = (not is_gw_offline) and detail.get("cpu_dvr_status") in ("Not Connected", "No Response", "Terputus")
 
                         dvr_cams_map = {str(c.get("channel")): c for c in dvr_d.get("cameras", [])}
                         if not raw_cams and dvr_d.get("cameras"):
@@ -678,7 +772,7 @@ class DVRReportService:
                                 rc["is_online"] = False
                                 rc["recording_status"] = "NOT_RECORD"
                                 rc["is_writing_to_hdd"] = False
-                                rc["recording_note"] = "NVR Disconnected ([NVR-CPU: TERPUTUS])"
+                                rc["recording_note"] = "NVR Disconnected"
 
                         logs = raw_payload.get("recent_system_logs", [])
                         for line in reversed(logs):
@@ -751,6 +845,7 @@ class DVRReportService:
                     live_payload=data.get("raw_payload"),
                     date_range_str=req_dr,
                     skip_history_rows=True,
+                    exclude_device_offline=True,
                 )
                 detail["period_hours"] = sla["period_hours_str"]
                 detail["cpu_dvr_uptime"] = sla.get("cpu_dvr_uptime_str", sla["gateway_uptime_str"])
@@ -780,8 +875,14 @@ class DVRReportService:
                         filtered_evs.append(ev)
                     dvr_events_d = filtered_evs
 
-                # Exclude storage full from recording trouble incidents (HDD loop overwrite 24/7 is standard and does not cause downtime)
-                dvr_events_d = [ev for ev in dvr_events_d if "HDD_FULL" not in str(ev.get("cause", "")).upper() and "STORAGE FULL" not in str(ev.get("title", "")).upper()]
+                # Exclude storage full / HDD loop overwrite alerts from recording trouble incidents
+                dvr_events_d = [
+                    ev for ev in dvr_events_d
+                    if not any(
+                        tok in f"{ev.get('title', '')} {ev.get('cause', '')}".upper()
+                        for tok in ("HDD_FULL", "STORAGE FULL", "STORAGE ERROR / HARDDISK")
+                    )
+                ]
 
                 from datetime import datetime, timezone, timedelta
                 from app.services.sla_calculator_service import WIB
@@ -849,7 +950,7 @@ class DVRReportService:
                     dvr_live = dvr_service._live_gateways.get(gid, {})
                     dvr_item = dvr_live.get("table_item", {})
 
-                    is_cpu_dvr_down = dvr_item.get("cpu_dvr") in ("Not Connected", "No Response", "Terputus") or detail.get("status") == "Offline"
+                    is_cpu_dvr_down = (not is_gw_offline) and dvr_item.get("cpu_dvr") in ("Not Connected", "No Response", "Terputus")
 
                     cam_list = detail.get("camera_list", [])
                     offline_cams = [c for c in cam_list if not c.get("is_online") or str(c.get("recording_status", "")).upper() == "NOT_RECORD"]
@@ -865,13 +966,19 @@ class DVRReportService:
                             dur_sec = max(60.0, (now_dt - st_dt).total_seconds())
                             dur_m = int(round(dur_sec / 60.0))
                             dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
-                            nvr_fail_msg = (
+                            nvr_fail_raw = (
                                 raw_payload.get("hardware_connections", {}).get("nvr_surveillance", {}).get("message")
                                 or nvr.get("error_message")
-                                or "Port 80 ISAPI timeout / Read timed out"
+                                or ""
                             )
-                            eth_fail_msg = raw_payload.get("hardware_connections", {}).get("ethernet_lan", {}).get("message")
-                            full_cause = f"{nvr_fail_msg}" + (f" | {eth_fail_msg}" if eth_fail_msg and "FAIL" in str(eth_fail_msg) else "")
+                            nvr_fail_msg = self._clean_nvr_error_en(nvr_fail_raw)
+                            eth_fail_raw = raw_payload.get("hardware_connections", {}).get("ethernet_lan", {}).get("message")
+                            eth_part = (
+                                f" | {self._clean_nvr_error_en(eth_fail_raw)}"
+                                if eth_fail_raw and "FAIL" in str(eth_fail_raw).upper()
+                                else ""
+                            )
+                            full_cause = f"{nvr_fail_msg}{eth_part}"
                             dvr_events_d.insert(0, {
                                 "no": 1,
                                 "start_time": st_str,
@@ -930,12 +1037,16 @@ class DVRReportService:
                             dur_m = int(round(dur_sec / 60.0))
                             dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
 
+                            comp_en = re.sub(r"\bKamera\b", "Camera", str(comp or ""), flags=re.IGNORECASE)
                             if "CAMERA_RECORDING_STALLED" in code:
-                                a_title = f"{comp} Video Recording Stalled (NOT_RECORD)"
+                                a_title = f"{comp_en} Video Recording Stalled"
+                                a_desc = f"{comp_en} video stream is not writing to NVR storage."
                             elif "CAMERA_OFFLINE" in code:
-                                a_title = f"{comp} Signal Loss / No Video (NOT_RECORD)"
+                                a_title = f"{comp_en} Signal Loss / No Video"
+                                a_desc = f"{comp_en} reported no video signal on NVR channel."
                             else:
-                                a_title = f"{comp}: {msg[:60]}"
+                                a_title = f"{comp_en}: {msg[:60]}"
+                                a_desc = msg
 
                             if a_title in seen_alert_titles:
                                 continue
@@ -952,9 +1063,9 @@ class DVRReportService:
                                 "date_str": a_dt.strftime("%Y-%m-%d"),
                                 "day_downtime_minutes": float(dur_m),
                                 "title": a_title,
-                                "description": msg,
-                                "cause": msg,
-                                "reason": msg,
+                                "description": a_desc,
+                                "cause": a_desc,
+                                "reason": a_desc,
                                 "status": "Active",
                                 "telemetry_history_id": None,
                                 "_raw_dt": a_dt,
@@ -962,8 +1073,18 @@ class DVRReportService:
                             }
                             injected_camera_alerts.append(ev_obj)
 
-                    for ev_obj in injected_camera_alerts:
-                        dvr_events_d.append(ev_obj)
+                    if injected_camera_alerts:
+                        # Drop redundant generic umbrella Active recording alerts when specific per-camera alerts exist
+                        dvr_events_d = [
+                            ev for ev in dvr_events_d
+                            if not (
+                                ev.get("metric") == "recording"
+                                and str(ev.get("status") or "").lower() == "active"
+                                and "channels writing to hdd" in str(ev.get("title") or "").lower()
+                            )
+                        ]
+                        for ev_obj in injected_camera_alerts:
+                            dvr_events_d.append(ev_obj)
 
                     # Only insert generic umbrella recording event if no specific camera-level active alert was injected and CPU-DVR is not already reported down
                     if is_rec_down and not injected_camera_alerts and not is_cpu_dvr_down:
@@ -1018,10 +1139,10 @@ class DVRReportService:
 
                     detail["cpu_dvr"] = dvr_item.get("cpu_dvr", "Connected")
 
-                    # Sync active recording and cpu_dvr incidents into daily_breakdown rows across dates
+                    # Sync only additional injected camera alerts not already accounted for in sla_calculator_service
                     breakdown = sla.get("daily_breakdown", [])
-                    active_rec_evs = [ev for ev in dvr_events_d if ev.get("metric") == "recording" and ev.get("status") == "Active"]
-                    if active_rec_evs or is_rec_down:
+                    if injected_camera_alerts:
+                        active_rec_evs = [ev for ev in injected_camera_alerts if ev.get("metric") == "recording" and ev.get("status") == "Active"]
                         for r in breakdown:
                             r_date_str = r.get("date")
                             try:
@@ -1056,7 +1177,7 @@ class DVRReportService:
                                 r["rec_channels"] = f"{rec_c} / {tot_c} Cams"
                                 r["rec_condition"] = "Not Recording" if rec_c == 0 else ("Full Recording" if rec_c == tot_c else "Partial Recording")
 
-                        # Sync top-level recording summary metrics
+                        # Sync top-level recording summary metrics & combined SLA
                         tot_rec_down = sum(float(r.get("rec_downtime_min", 0)) for r in breakdown)
                         tot_obs = sum(float(r.get("observation_min", 0)) for r in breakdown)
                         tot_rec_up = max(0.0, tot_obs - tot_rec_down)
@@ -1067,6 +1188,22 @@ class DVRReportService:
                         detail["rec_tidak_merekam_pct"] = f"{round(100.0 - tot_rec_sr, 1)}%"
                         detail["rec_uptime"] = f"{up_m // 60}h {up_m % 60}m" if up_m >= 60 and up_m % 60 else (f"{up_m // 60}h" if up_m >= 60 else f"{up_m}m")
                         detail["rec_uptime_pct"] = f"{tot_rec_sr}%"
+                        detail["sla"] = round(min(100.0, (cpu_sr + cam_sr + tot_rec_sr) / 3.0), 1)
+
+                    # Attach per-camera active stall metadata so Daily Recording Status Record shows exact per-channel downtime today
+                    cam_stalls = sla_calculator_service._extract_active_recording_stalls(
+                        live_payload=raw_payload,
+                        now_wib=now_dt,
+                    )
+                    stall_by_cam = {str(s["cam_id"]): s for s in cam_stalls if s.get("cam_id")}
+                    for rc in detail.get("camera_list", []):
+                        rc_id = str(rc.get("id") or rc.get("channel") or "")
+                        if rc_id in stall_by_cam:
+                            st_c = stall_by_cam[rc_id]
+                            rc["active_stall_start"] = st_c["start_dt"].strftime("%Y-%m-%d %H:%M:%S")
+                            rc["active_stall_minutes"] = round(float(st_c["duration_minutes"]), 1)
+                            rc["recording_status"] = "NOT_RECORD"
+                            rc["is_writing_to_hdd"] = False
                 except Exception as e:
                     logger.error(f"Error syncing DVR live events: {e}")
 
@@ -1093,6 +1230,7 @@ class DVRReportService:
                 live_payload=first_data.get("raw_payload"),
                 date_range_str=req_dr,
                 skip_history_rows=True,
+                exclude_device_offline=True,
             )
             detail["period_hours"] = sla["period_hours_str"]
             detail["cpu_dvr_uptime"] = sla.get("cpu_dvr_uptime_str", sla["gateway_uptime_str"])
@@ -1121,28 +1259,29 @@ class DVRReportService:
         return {
             "id": gateway_id,
             "status": "Offline",
-            "location": "Tidak Diketahui",
-            "type": "SmartBox Hitam",
-            "dvr_model": "Tidak Ada Data",
+            "location": "Unknown",
+            "customer": "-",
+            "type": "SmartBox Black",
+            "dvr_model": "-",
             "kamera_channels": "0 Channel",
-            "storage_capacity": "0 GB",
+            "storage_capacity": "-",
             "period": date_range or get_default_period_str(),
 
-            "period_hours": "(744 jam)",
-            "cpu_dvr_uptime": "0h 00m",
+            "period_hours": "(0 hrs)",
+            "cpu_dvr_uptime": "0m",
             "cpu_dvr_uptime_pct": "0%",
-            "cpu_dvr_offline": "744h 00m",
-            "cpu_dvr_offline_pct": "100%",
+            "cpu_dvr_offline": "0m",
+            "cpu_dvr_offline_pct": "0%",
             "success_rate": "0%",
             "success_rate_checks": "(0 / 0 check)",
-            "avg_response_time": "0 ms",
-            "rec_uptime": "0h 00m",
+            "avg_response_time": "-",
+            "rec_uptime": "0m",
             "rec_uptime_pct": "0%",
-            "rec_tidak_merekam": "744h 00m",
-            "rec_tidak_merekam_pct": "100%",
-            "rec_error": "0h 00m",
+            "rec_tidak_merekam": "0m",
+            "rec_tidak_merekam_pct": "0%",
+            "rec_error": "0m",
             "rec_error_pct": "0%",
-            "storage_used_pct": 0,
+            "storage_used_pct": None,
             "kamera_total": 0,
             "kamera_online": 0,
             "kamera_no_video": 0,
@@ -1150,6 +1289,203 @@ class DVRReportService:
             "timeline_tracks": [],
             "trouble_events": [],
         }
+
+    def get_incident_evidence(
+        self,
+        gateway_id: str,
+        start_time: str,
+        end_time: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetch real NVR/DVR forensic evidence & strict DVR/Camera/Recording system logs around an incident window."""
+        from datetime import timezone, timedelta
+        from app.core.database import SessionLocal
+        from app.models.gateway_models import Device, GatewayTelemetryHistory
+        from app.services.sla_calculator_service import WIB
+
+        def _parse_wib(ts_str: Optional[str]) -> Optional[datetime]:
+            if not ts_str:
+                return None
+            clean = str(ts_str).strip()
+            if len(clean) >= 19 and clean[4] == "-":
+                try:
+                    return datetime.strptime(clean[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB)
+                except Exception:
+                    return None
+            return None
+
+        st_wib = _parse_wib(start_time)
+        en_wib = _parse_wib(end_time) or (st_wib + timedelta(minutes=5) if st_wib else None)
+        if not st_wib:
+            return {"evidence_summary": None, "system_logs": []}
+
+        win_s_utc = (st_wib - timedelta(minutes=15)).astimezone(timezone.utc).replace(tzinfo=None)
+        win_e_utc = (en_wib + timedelta(minutes=10)).astimezone(timezone.utc).replace(tzinfo=None)
+
+        db = SessionLocal()
+        try:
+            dev = db.query(Device).filter(Device.name == gateway_id).first()
+            if not dev:
+                return {"evidence_summary": None, "system_logs": []}
+
+            rows = (
+                db.query(GatewayTelemetryHistory)
+                .filter(
+                    GatewayTelemetryHistory.device_id == dev.id,
+                    GatewayTelemetryHistory.deleted_at.is_(None),
+                    GatewayTelemetryHistory.recorded_at >= win_s_utc,
+                    GatewayTelemetryHistory.recorded_at <= win_e_utc,
+                )
+                .order_by(GatewayTelemetryHistory.recorded_at.asc())
+                .limit(20)
+                .all()
+            )
+
+            if not rows:
+                st_utc = st_wib.astimezone(timezone.utc).replace(tzinfo=None)
+                last_row = (
+                    db.query(GatewayTelemetryHistory)
+                    .filter(
+                        GatewayTelemetryHistory.device_id == dev.id,
+                        GatewayTelemetryHistory.deleted_at.is_(None),
+                        GatewayTelemetryHistory.recorded_at <= st_utc,
+                    )
+                    .order_by(GatewayTelemetryHistory.recorded_at.desc())
+                    .first()
+                )
+                if last_row:
+                    rows = [last_row]
+
+            best_row = None
+            for r in rows:
+                r_wib = r.recorded_at.replace(tzinfo=timezone.utc).astimezone(WIB) if r.recorded_at.tzinfo is None else r.recorded_at.astimezone(WIB)
+                if st_wib <= r_wib <= en_wib:
+                    best_row = r
+                    break
+            if not best_row:
+                for r in rows:
+                    r_wib = r.recorded_at.replace(tzinfo=timezone.utc).astimezone(WIB) if r.recorded_at.tzinfo is None else r.recorded_at.astimezone(WIB)
+                    if r_wib <= st_wib:
+                        best_row = r
+            if not best_row and rows:
+                best_row = rows[0]
+
+            # Resolve configured cameras so evidence summary & logs never report unconfigured dummy NVR ports
+            configured_cam_ids = set()
+            dev_prop = getattr(dev, "property", None) if dev else None
+            if isinstance(dev_prop, dict):
+                sc = dev_prop.get("selected_cameras")
+                if isinstance(sc, list) and sc:
+                    configured_cam_ids = {str(x) for x in sc}
+                elif isinstance(dev_prop.get("total_cameras"), int) and dev_prop["total_cameras"] > 0:
+                    configured_cam_ids = {str(i + 1) for i in range(dev_prop["total_cameras"])}
+
+            def _translate_evidence_log_en(line_txt: str) -> str:
+                t = line_txt
+                t = re.sub(
+                    r"Rekaman\s+Kamera\s+#(\d+)\s*(\([^)]*\))?\s*macet\s+tidak\s+tertulis\s+ke\s+HDD\s+sejak\s+([^!(]+?)\s*\(Terakhir:\s*([^)]+)\)!?",
+                    r"Camera #\1 \2 video recording stalled (not writing to HDD for \3; last write: \4)",
+                    t,
+                    flags=re.IGNORECASE,
+                )
+                t = re.sub(
+                    r"Kamera\s+#(\d+)\s*(\([^)]*\))?\s*status\s+ON\s+CAM\s+tetapi\s+rekaman\s+TIDAK\s+MASUK\s+ke\s+Harddisk\s*\(0\s+segmen\s+tersimpan\s+hari\s+ini\)!?",
+                    r"Camera #\1 \2 is online (ON CAM) but video is NOT writing to HDD (0 segments saved today)",
+                    t,
+                    flags=re.IGNORECASE,
+                )
+                t = re.sub(
+                    r"NVR\s+dalam\s+kondisi\s+online\s+tetapi\s+TIDAK\s+sedang\s+merekam\s+video!?",
+                    "NVR is online but NOT currently recording video",
+                    t,
+                    flags=re.IGNORECASE,
+                )
+                t = re.sub(
+                    r"Kamera\s+#(\d+)\s*(\([^)]*\))?\s*terputus\s*/\s*NO\s+VIDEO\s*\(Kabel\s+lepas\s+atau\s+kamera\s+mati\)\.?",
+                    r"Camera #\1 \2 disconnected / NO VIDEO (cable unplugged or camera powered off)",
+                    t,
+                    flags=re.IGNORECASE,
+                )
+                t = re.sub(r"\b(\d+)\s+jam\s+lalu\b", r"\1h ago", t, flags=re.IGNORECASE)
+                t = re.sub(r"\b(\d+)\s+menit\s+lalu\b", r"\1m ago", t, flags=re.IGNORECASE)
+                t = re.sub(r"\s{2,}", " ", t).strip()
+                return t
+
+            evidence_summary = None
+            if best_row:
+                pl = best_row.raw_payload or {}
+                if not configured_cam_ids and isinstance(pl.get("property"), dict):
+                    sc_pl = pl["property"].get("selected_cameras")
+                    if isinstance(sc_pl, list) and sc_pl:
+                        configured_cam_ids = {str(x) for x in sc_pl}
+                r_wib = best_row.recorded_at.replace(tzinfo=timezone.utc).astimezone(WIB) if best_row.recorded_at.tzinfo is None else best_row.recorded_at.astimezone(WIB)
+                rec_ts = r_wib.strftime("%d %b %Y %H:%M:%S WIB")
+                nvr = pl.get("nvr_surveillance", {}) or {}
+                hw_conn = pl.get("hardware_connections", {}) or {}
+                nvr_conn = hw_conn.get("nvr_surveillance", {}) or {}
+                nvr_status = str(nvr_conn.get("status") or nvr.get("status") or "").upper()
+                nvr_ok = nvr_status in ("CONNECTED", "GOOD", "OK", "WARNING") or bool(nvr.get("connected"))
+                cams = nvr.get("cameras", {}) or {}
+                cam_list_raw = cams.get("camera_list") or []
+                if configured_cam_ids and cam_list_raw:
+                    cam_list_eff = [c for c in cam_list_raw if str(c.get("id")) in configured_cam_ids]
+                    tot_c = len(cam_list_eff) or len(configured_cam_ids)
+                    on_c = sum(1 for c in cam_list_eff if c.get("is_online"))
+                else:
+                    tot_c = cams.get("total_cameras") or len(cam_list_raw)
+                    on_c = cams.get("online_count") if cams.get("online_count") is not None else sum(1 for c in cam_list_raw if c.get("is_online"))
+                rec_info = nvr.get("recording", {}) or {}
+                is_rec = bool(rec_info.get("is_recording"))
+                err_msg = self._clean_nvr_error_en(nvr_conn.get("message") or nvr.get("error_message"))
+
+                if not nvr_ok:
+                    evidence_summary = f"NVR unreachable from CPU (status: {nvr_status or 'OFFLINE'}, detail: {err_msg}) · Recorded at {rec_ts}"
+                elif not is_rec:
+                    evidence_summary = f"CCTV recording inactive (cameras online: {on_c}/{tot_c}, recording: NOT_RECORD) · Recorded at {rec_ts}"
+                elif tot_c > 0 and on_c < tot_c:
+                    evidence_summary = f"Camera signal loss detected (online: {on_c}/{tot_c} channels) · Recorded at {rec_ts}"
+                else:
+                    evidence_summary = f"NVR Connected (cameras online: {on_c}/{tot_c}, recording: Active) · Recorded at {rec_ts}"
+
+            log_s_strict = st_wib - timedelta(minutes=1)
+            log_e_strict = en_wib + timedelta(minutes=1)
+            seen_logs = set()
+            matched_logs = []
+            for r in rows:
+                pl = r.raw_payload or {}
+                raw_logs = pl.get("recent_system_logs") or []
+                if isinstance(raw_logs, str):
+                    raw_logs = raw_logs.strip().split("\n")
+                for line in raw_logs:
+                    s_line = str(line).strip()
+                    if not s_line or s_line in seen_logs:
+                        continue
+                    low = s_line.lower()
+                    # Strict whitelist: ONLY NVR / DVR / Camera / Recording / HDD lines
+                    if not any(k in low for k in ("nvr", "dvr", "kamera", "camera", "record", "rekam", "isapi", "hikvision", "hdd", "harddisk")):
+                        continue
+                    # Exclude unrelated cellular / power / storage partition / zigbee / normal 24/7 loop overwrite noise
+                    if any(skip in low for skip in ("ppp", "seluler", "modem", "quectel", "sim", "csq", "adaptor", "undervoltage", "kapasitas partisi", "flash storage", "zigbee", "mqtt fail", "loop overwrite", "kapasitas harddisk nvr penuh")):
+                        continue
+                    # Exclude logs specifically about unconfigured dummy camera channels (e.g. CH3/CH4 on a 2-cam site)
+                    if configured_cam_ids and "nvr recording:" not in low:
+                        cam_m = re.search(r"\b(?:kamera|camera|ch|channel)\s*#?\s*0*(\d+)\b", s_line, re.IGNORECASE)
+                        if cam_m and cam_m.group(1) not in configured_cam_ids:
+                            continue
+                    if s_line.startswith("[") and len(s_line) >= 21 and s_line[5] == "-":
+                        l_dt = _parse_wib(s_line[1:20])
+                        if l_dt and (l_dt < log_s_strict or l_dt > log_e_strict):
+                            continue
+                    seen_logs.add(s_line)
+                    is_err = any(k in low for k in ("terputus", "offline", "not_record", "macet", "tidak masuk", "tidak sedang merekam", "no video", "timeout", "gagal", "error", "fail", "[err", "[crit"))
+                    matched_logs.append({"line": _translate_evidence_log_en(s_line), "is_error": is_err})
+
+            matched_logs.sort(key=lambda x: x["line"][:21])
+            return {
+                "evidence_summary": evidence_summary,
+                "system_logs": matched_logs[:8],
+            }
+        finally:
+            db.close()
 
 
 dvr_report_service = DVRReportService()

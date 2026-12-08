@@ -29,7 +29,7 @@ class DVRReportItem(BaseModel):
     sla: Optional[float] = 100.0
     
     storage_kapasitas: str
-    storage_terpakai_pct: int
+    storage_terpakai_pct: Optional[int] = None
     storage_rata_rata: str
     
     jumlah_event: int
@@ -49,6 +49,7 @@ class ReportPaginationInfo(BaseModel):
 class DVRReportData(BaseModel):
     gateways: List[DVRReportItem]
     pagination: ReportPaginationInfo
+    client_options: Optional[List[str]] = None
 
 
 class DVRReportResponse(BaseModel):
@@ -90,6 +91,11 @@ class DVRReportGatewayDetail(BaseModel):
     id: str
     status: str
     location: str
+    customer: Optional[str] = None
+    cpu_dvr_status: Optional[str] = None
+    sla: Optional[float] = None
+    is_last_known: Optional[bool] = None
+    last_connected_at: Optional[str] = None
     type: str
     dvr_model: str
     kamera_channels: str
@@ -109,7 +115,7 @@ class DVRReportGatewayDetail(BaseModel):
     rec_tidak_merekam_pct: str
     rec_error: str
     rec_error_pct: str
-    storage_used_pct: int
+    storage_used_pct: Optional[int] = None
     kamera_total: int
     kamera_online: int
     kamera_no_video: int

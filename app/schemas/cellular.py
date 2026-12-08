@@ -16,6 +16,10 @@ class CellularSummary(BaseModel):
     total_gateways: int
     online: int
     online_percent: float
+    connected: Optional[int] = None
+    connected_percent: Optional[float] = None
+    cellular_issue: Optional[int] = None
+    cellular_issue_percent: Optional[float] = None
     offline: int
     offline_percent: float
     degraded: int

@@ -137,20 +137,29 @@ def _merge_and_style_header_block(
         ws.merge_cells(start_row=start_row, start_column=start_col, end_row=end_row, end_column=end_col)
 
 
-def _autofit_columns(ws, min_width=12, max_width=45):
-    """Auto-adjusts column widths to content with safety margins."""
+def _autofit_columns(ws, min_width=12, max_width=45, header_start_row=5):
+    """Auto-adjusts column widths to content + non-merged header cells with safety margins."""
+    merged_multi_col = set()
+    for rng in ws.merged_cells.ranges:
+        if rng.min_col != rng.max_col:
+            for r in range(rng.min_row, rng.max_row + 1):
+                for c in range(rng.min_col, rng.max_col + 1):
+                    merged_multi_col.add((r, c))
+
     for col in ws.columns:
         max_len = 0
-        col_letter = get_column_letter(col[0].column)
+        col_idx = col[0].column
+        col_letter = get_column_letter(col_idx)
         for cell in col:
-            # Skip title rows and merged KPI rows for width estimation
-            if cell.row <= 7:
+            if cell.row < header_start_row:
                 continue
-            if cell.value:
+            if (cell.row, col_idx) in merged_multi_col:
+                continue
+            if cell.value is not None:
                 s = str(cell.value)
                 max_len = max(max_len, len(s))
 
-        calc_width = max(min_width, min(max_len + 3, max_width))
+        calc_width = max(min_width, min(max_len + 4, max_width))
         ws.column_dimensions[col_letter].width = calc_width
 
 
@@ -163,10 +172,9 @@ def build_dvr_report_excel(
 ) -> io.BytesIO:
     """
     Builds a formatted Excel workbook for DVR & Recording Report matching the UI:
-    - 2-Tier grouped headers with vertical & horizontal cell merges
-    - Exact columns: Location, Type, DVR/NVR, CPU-DVR (Uptime, Offline, SR),
-      Camera (Total, Online, Loss, SR), Recording (Record, Not Record, SR),
-      DVR Storage (Capacity, Used, Retention), Combined SLA %
+    - 2-Tier grouped headers (without DVR Storage — shown in Device Detail & PDF):
+      No., Location, Client, Type, CPU – DVR Communication (Uptime, Downtime, SR),
+      Camera Status (Total, Online, Loss, SR), Recording Status (Record, Not Record, SR), UPTIME (%)
     """
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -184,50 +192,51 @@ def build_dvr_report_excel(
 
     start_row = _apply_title_block(
         ws,
-        title="REPORT DVR",
+        title="REPORT DVR & RECORDING",
         date_range=date_range,
         total_records=len(gateways),
         kpis=kpis,
         include_brand=False,
     )
 
+    ws.row_dimensions[1].height = 24
+    ws.row_dimensions[2].height = 18
+
     r1 = start_row
     r2 = start_row + 1
 
-    ws.row_dimensions[r1].height = 24
-    ws.row_dimensions[r2].height = 20
+    ws.row_dimensions[r1].height = 26
+    ws.row_dimensions[r2].height = 24
 
-    # 1. Tier 1 Headers (Merged Vertically or Horizontally)
+    # 1. Tier 1 Headers (matches Report DVR UI table — DVR Storage hidden)
     _merge_and_style_header_block(ws, r1, 1, r2, 1, "No.")
     _merge_and_style_header_block(ws, r1, 2, r2, 2, "Location")
     _merge_and_style_header_block(ws, r1, 3, r2, 3, "Client")
     _merge_and_style_header_block(ws, r1, 4, r2, 4, "Type")
     _merge_and_style_header_block(ws, r1, 5, r1, 7, "CPU – DVR Communication")
-    _merge_and_style_header_block(ws, r1, 8, r1, 11, "Camera Status")
-    _merge_and_style_header_block(ws, r1, 12, r1, 14, "Recording Status")
-    _merge_and_style_header_block(ws, r1, 15, r1, 17, "DVR Storage")
-    _merge_and_style_header_block(ws, r1, 18, r2, 18, "SLA (%)")
+    _merge_and_style_header_block(ws, r1, 8, r1, 10, "Recording Status")
+    _merge_and_style_header_block(ws, r1, 11, r1, 14, "Camera Status")
+    _merge_and_style_header_block(ws, r1, 15, r2, 15, "UPTIME (%)")
 
     # 2. Tier 2 Sub-headers
     sub_headers = {
         5: "Uptime",
-        6: "Offline",
+        6: "Downtime",
         7: "Success Rate (%)",
-        8: "Total",
-        9: "Online",
-        10: "Loss",
-        11: "Success Rate (%)",
-        12: "Record",
-        13: "Not Record",
+        8: "Record",
+        9: "Not Record",
+        10: "Success Rate (%)",
+        11: "Total",
+        12: "Online",
+        13: "Loss",
         14: "Success Rate (%)",
-        15: "Capacity",
-        16: "Used (%)",
-        17: "Retention",
     }
     for col_idx, text in sub_headers.items():
         _merge_and_style_header_block(
             ws, r2, col_idx, r2, col_idx, text, fill=SUBHEADER_FILL, font=SUBHEADER_FONT
         )
+
+    ws.freeze_panes = f"A{r2 + 1}"
 
     # 3. Data Rows
     curr_row = r2 + 1
@@ -236,36 +245,41 @@ def build_dvr_report_excel(
         is_even = (idx % 2 == 0)
         row_fill = ZEBRA_FILL if is_even else None
 
+        raw_type = str(gw.get("type") or "-")
+        if "hitam" in raw_type.lower():
+            type_label = "SmartBox Black"
+        elif "putih" in raw_type.lower():
+            type_label = "SmartBox White"
+        else:
+            type_label = raw_type
+
         cam_tot = gw.get("kamera_total", 0)
         cam_on = gw.get("kamera_online", 0)
         cam_loss = gw.get("kamera_offline") if gw.get("kamera_offline") is not None else max(0, cam_tot - cam_on)
         cam_sr = round((cam_on / max(1, cam_tot)) * 100.0, 1) if cam_tot > 0 else 100.0
 
+        cpu_sr = gw.get("cpu_dvr_success_rate")
+        rec_sr = gw.get("rec_success_rate")
         sla_val = gw.get("sla")
-        if sla_val is None:
-            cpu_sr = float(gw.get("cpu_dvr_success_rate", 100.0))
-            rec_sr = float(gw.get("rec_success_rate", 100.0))
-            sla_val = round((cpu_sr + cam_sr + rec_sr) / 3.0, 1)
+        if sla_val is None and cpu_sr is not None and rec_sr is not None:
+            sla_val = round((float(cpu_sr) + cam_sr + float(rec_sr)) / 3.0, 1)
 
         row_values = [
             idx,
-            gw.get("location") or gw.get("id"),
-            gw.get("customer", "-"),
-            gw.get("type", "SmartBox Putih"),
-            gw.get("cpu_dvr_uptime", "0m"),
-            gw.get("cpu_dvr_offline", "0m"),
-            f"{gw.get('cpu_dvr_success_rate', 100.0)}%",
+            gw.get("location") or gw.get("id") or "-",
+            gw.get("customer") or "-",
+            type_label,
+            gw.get("cpu_dvr_uptime") or "-",
+            gw.get("cpu_dvr_offline") or "0m",
+            f"{cpu_sr}%" if cpu_sr is not None else "-",
+            gw.get("rec_uptime") or "-",
+            gw.get("rec_tidak_merekam") or "0m",
+            f"{rec_sr}%" if rec_sr is not None else "-",
             cam_tot,
             cam_on,
             cam_loss,
             f"{cam_sr}%",
-            gw.get("rec_uptime", "0m"),
-            gw.get("rec_tidak_merekam", "0m"),
-            f"{gw.get('rec_success_rate', 100.0)}%",
-            gw.get("storage_kapasitas", "4.0 TB"),
-            f"{gw.get('storage_terpakai_pct', 0)}%",
-            gw.get("storage_rata_rata", "30 Hari"),
-            f"{sla_val}%",
+            f"{sla_val}%" if sla_val is not None else "-",
         ]
 
         for col_idx, val in enumerate(row_values, 1):
@@ -275,18 +289,18 @@ def build_dvr_report_excel(
             if row_fill:
                 cell.fill = row_fill
 
-            if col_idx in [1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]:
+            if col_idx in [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]:
                 cell.alignment = Alignment(horizontal="center", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
 
-            # Green highlight for normal uptime/record, red for downtime
-            if col_idx in [5, 9, 12]:
-                cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_SUCCESS_TEXT)
-            elif col_idx in [6, 10, 13]:
-                if str(val) not in ["0m", "0", "0h", "0.0"]:
+            if col_idx in [5, 8, 12]:
+                if str(val) != "-":
+                    cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_SUCCESS_TEXT)
+            elif col_idx in [6, 9, 13]:
+                if str(val) not in ["0m", "0", "0h", "0.0", "-"]:
                     cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_DANGER_TEXT)
-            elif col_idx == 18:
+            elif col_idx == 15 and str(val) != "-":
                 try:
                     num_sla = float(str(val).replace("%", ""))
                     if num_sla >= 98.0:
@@ -301,6 +315,26 @@ def build_dvr_report_excel(
         curr_row += 1
 
     _autofit_columns(ws)
+    min_col_widths = {
+        "A": 6,
+        "B": 34,
+        "C": 14,
+        "D": 18,
+        "E": 14,
+        "F": 14,
+        "G": 20,
+        "H": 14,
+        "I": 14,
+        "J": 20,
+        "K": 10,
+        "L": 10,
+        "M": 10,
+        "N": 20,
+        "O": 15,
+    }
+    for col_l, min_w in min_col_widths.items():
+        cur_w = ws.column_dimensions[col_l].width or 0
+        ws.column_dimensions[col_l].width = max(cur_w, min_w)
     ws.column_dimensions["A"].width = 6
 
     stream = io.BytesIO()
@@ -316,9 +350,9 @@ def build_cellular_report_excel(
 ) -> io.BytesIO:
     """
     Builds a formatted Excel workbook for Cellular Report matching the UI:
-    - 2-Tier grouped headers: Location, Type, Modem Device (Name, Avg Temp),
-      SIM Card & Data (Provider, SIM Card No., Remaining Quota),
-      CPU – Modem (Uptime, Downtime, SR), Network Connection (Uptime, Downtime, SR, RSRP)
+    - 2-Tier grouped headers: No., Location, Client, Type, Modem Device (Avg Temp),
+      CPU – Modem Communication (Uptime, Downtime, Success Rate),
+      Network Connection (Uptime, Downtime, Success Rate, Avg RSRP), UPTIME (%)
     """
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -343,41 +377,43 @@ def build_cellular_report_excel(
         include_brand=False,
     )
 
+    ws.row_dimensions[1].height = 24
+    ws.row_dimensions[2].height = 18
+
     r1 = start_row
     r2 = start_row + 1
 
-    ws.row_dimensions[r1].height = 24
-    ws.row_dimensions[r2].height = 20
+    ws.row_dimensions[r1].height = 26
+    ws.row_dimensions[r2].height = 24
 
-    # 1. Tier 1 Headers
+    # 1. Tier 1 Headers (matches Report Cellular UI table — SIM Card & Data hidden)
     _merge_and_style_header_block(ws, r1, 1, r2, 1, "No.")
     _merge_and_style_header_block(ws, r1, 2, r2, 2, "Location")
     _merge_and_style_header_block(ws, r1, 3, r2, 3, "Client")
     _merge_and_style_header_block(ws, r1, 4, r2, 4, "Type")
     _merge_and_style_header_block(ws, r1, 5, r1, 5, "Modem Device")
-    _merge_and_style_header_block(ws, r1, 6, r1, 8, "SIM Card & Data")
-    _merge_and_style_header_block(ws, r1, 9, r1, 11, "CPU – Modem Communication")
-    _merge_and_style_header_block(ws, r1, 12, r1, 15, "Network Connection")
-    _merge_and_style_header_block(ws, r1, 16, r2, 16, "SLA")
+    _merge_and_style_header_block(ws, r1, 6, r1, 8, "CPU – Modem Communication")
+    _merge_and_style_header_block(ws, r1, 9, r1, 12, "Cellular Connection")
+    _merge_and_style_header_block(ws, r1, 13, r2, 13, "UPTIME (%)")
 
     # 2. Tier 2 Sub-headers
     sub_headers = {
         5: "Avg Temp (°C)",
-        6: "Provider",
-        7: "SIM Card No.",
-        8: "Remaining Quota",
+        6: "Uptime",
+        7: "Downtime",
+        8: "Success Rate (%)",
         9: "Uptime",
         10: "Downtime",
         11: "Success Rate (%)",
-        12: "Uptime",
-        13: "Downtime",
-        14: "Success Rate (%)",
-        15: "Avg RSRP (dBm)",
+        12: "Avg RSRP (dBm)",
     }
     for col_idx, text in sub_headers.items():
         _merge_and_style_header_block(
             ws, r2, col_idx, r2, col_idx, text, fill=SUBHEADER_FILL, font=SUBHEADER_FONT
         )
+
+    # Lock headers while scrolling
+    ws.freeze_panes = f"A{r2 + 1}"
 
     # 3. Data Rows
     curr_row = r2 + 1
@@ -386,29 +422,45 @@ def build_cellular_report_excel(
         is_even = (idx % 2 == 0)
         row_fill = ZEBRA_FILL if is_even else None
 
+        raw_type = str(gw.get("type") or "-")
+        if "hitam" in raw_type.lower():
+            type_label = "SmartBox Black"
+        elif "putih" in raw_type.lower():
+            type_label = "SmartBox White"
+        else:
+            type_label = raw_type
+
+        temp_val = gw.get("modem_temp") if gw.get("modem_temp") is not None else gw.get("network_avg_temp")
+        temp_str = f"{temp_val}°C" if temp_val is not None else "-"
+
+        cpu_sr = gw.get("cpu_modem_success_rate")
+        cpu_sr_str = f"{cpu_sr}%" if cpu_sr is not None else "-"
+
+        net_sr = gw.get("network_success_rate")
+        net_sr_str = f"{net_sr}%" if net_sr is not None else "-"
+
+        rsrp_val = gw.get("network_avg_rsrp")
+        rsrp_str = f"{rsrp_val} dBm" if rsrp_val is not None and rsrp_val != 0 else "-"
+
         sla_val = gw.get("sla")
-        if sla_val is None:
-            c_sr = float(gw.get("cpu_modem_success_rate", 100.0))
-            n_sr = float(gw.get("network_success_rate", 100.0))
-            sla_val = round((c_sr + n_sr) / 2.0, 1)
+        if sla_val is None and cpu_sr is not None and net_sr is not None:
+            sla_val = round((float(cpu_sr) + float(net_sr)) / 2.0, 1)
+        sla_str = f"{sla_val}%" if sla_val is not None else "-"
 
         row_values = [
             idx,
-            gw.get("location") or gw.get("id"),
-            gw.get("customer", "-"),
-            gw.get("type", "SmartBox Putih"),
-            f"{gw.get('modem_temp', gw.get('network_avg_temp', 42))}°C",
-            gw.get("provider", "Telkomsel"),
-            gw.get("sim_number", "-"),
-            gw.get("quota_info", "15.4 GB"),
-            gw.get("cpu_modem_uptime", "0m"),
-            gw.get("cpu_modem_offline", "0m"),
-            f"{gw.get('cpu_modem_success_rate', 100.0)}%",
-            gw.get("network_uptime", "0m"),
-            gw.get("network_offline", "0m"),
-            f"{gw.get('network_success_rate', 100.0)}%",
-            f"{gw.get('network_avg_rsrp', -85)} dBm",
-            f"{sla_val}%",
+            gw.get("location") or gw.get("id") or "-",
+            gw.get("customer") or "-",
+            type_label,
+            temp_str,
+            gw.get("cpu_modem_uptime") or "-",
+            gw.get("cpu_modem_offline") or "-",
+            cpu_sr_str,
+            gw.get("network_uptime") or "-",
+            gw.get("network_offline") or "-",
+            net_sr_str,
+            rsrp_str,
+            sla_str,
         ]
 
         for col_idx, val in enumerate(row_values, 1):
@@ -418,17 +470,18 @@ def build_cellular_report_excel(
             if row_fill:
                 cell.fill = row_fill
 
-            if col_idx in [1, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16]:
+            if col_idx in [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]:
                 cell.alignment = Alignment(horizontal="center", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
 
-            if col_idx in [9, 12]:
-                cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_SUCCESS_TEXT)
-            elif col_idx in [10, 13]:
-                if str(val) not in ["0m", "0", "0h"]:
+            if col_idx in [6, 9]:
+                if str(val) != "-":
+                    cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_SUCCESS_TEXT)
+            elif col_idx in [7, 10]:
+                if str(val) not in ["0m", "0", "0h", "-"]:
                     cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_DANGER_TEXT)
-            elif col_idx == 16:
+            elif col_idx == 13 and str(val) != "-":
                 try:
                     num_sla = float(str(val).replace("%", ""))
                     if num_sla >= 98.0:
@@ -443,6 +496,25 @@ def build_cellular_report_excel(
         curr_row += 1
 
     _autofit_columns(ws)
+    # Enforce generous minimum widths so 2-tier headers never wrap or clip
+    min_col_widths = {
+        "A": 6,
+        "B": 34,
+        "C": 14,
+        "D": 17,
+        "E": 18,
+        "F": 14,
+        "G": 14,
+        "H": 18,
+        "I": 14,
+        "J": 14,
+        "K": 18,
+        "L": 18,
+        "M": 15,
+    }
+    for col_l, min_w in min_col_widths.items():
+        cur_w = ws.column_dimensions[col_l].width or 0
+        ws.column_dimensions[col_l].width = max(cur_w, min_w)
     ws.column_dimensions["A"].width = 6
 
     stream = io.BytesIO()
@@ -470,7 +542,7 @@ def build_health_report_excel(
     kpis = []
     if summary:
         kpis = [
-            ("Total Gateway", summary.get("total_gateways", len(gateways))),
+            ("Total Devices", summary.get("total_gateways", len(gateways))),
             ("Normal Health", f"{summary.get('normal', 0)} ({summary.get('normal_percent', 0)}%)"),
             ("Warning / Caution", f"{summary.get('warning', 0)} ({summary.get('warning_percent', 0)}%)"),
             ("Critical Health", f"{summary.get('critical', 0)} ({summary.get('critical_percent', 0)}%)"),
@@ -478,7 +550,7 @@ def build_health_report_excel(
 
     start_row = _apply_title_block(
         ws,
-        title="REPORT HEALTH",
+        title="REPORT SYSTEM HEALTH",
         date_range=date_range,
         total_records=len(gateways),
         kpis=kpis,
@@ -491,36 +563,25 @@ def build_health_report_excel(
     ws.row_dimensions[r1].height = 24
     ws.row_dimensions[r2].height = 20
 
-    # 1. Tier 1 Headers
+    # 1. Tier 1 Headers (12 columns matching simplified Main Table UI)
     _merge_and_style_header_block(ws, r1, 1, r2, 1, "No.")
     _merge_and_style_header_block(ws, r1, 2, r2, 2, "Location")
     _merge_and_style_header_block(ws, r1, 3, r2, 3, "Client")
     _merge_and_style_header_block(ws, r1, 4, r2, 4, "Type")
-    _merge_and_style_header_block(ws, r1, 5, r1, 6, "Device")
-    _merge_and_style_header_block(ws, r1, 7, r1, 9, "CPU Status")
-    _merge_and_style_header_block(ws, r1, 10, r1, 12, "RAM Status")
-    _merge_and_style_header_block(ws, r1, 13, r1, 15, "Storage Usage")
-    _merge_and_style_header_block(ws, r1, 16, r1, 17, "Storage Health")
-    _merge_and_style_header_block(ws, r1, 18, r1, 19, "System Temperature")
-    _merge_and_style_header_block(ws, r1, 20, r2, 20, "SLA")
+    _merge_and_style_header_block(ws, r1, 5, r2, 5, "Avg RAM (%)")
+    _merge_and_style_header_block(ws, r1, 6, r1, 7, "CPU")
+    _merge_and_style_header_block(ws, r1, 8, r1, 9, "Storage")
+    _merge_and_style_header_block(ws, r1, 10, r1, 11, "Device")
+    _merge_and_style_header_block(ws, r1, 12, r2, 12, "UPTIME")
 
     # 2. Tier 2 Sub-headers
     sub_headers = {
-        5: "Uptime",
-        6: "Downtime",
-        7: "Avg (%)",
-        8: "Max (%)",
-        9: ">80% Duration",
-        10: "Avg (%)",
-        11: "Max (%)",
-        12: ">80% Duration",
-        13: "Avg (%)",
-        14: "Max (%)",
-        15: ">90% Duration",
-        16: "Health Status",
-        17: "Life (%)",
-        18: "Avg (°C)",
-        19: "Peak (°C)",
+        6: "Avg Usage (%)",
+        7: "Avg Temp (°C)",
+        8: "Avg Usage (%)",
+        9: "Health",
+        10: "Uptime",
+        11: "Downtime",
     }
     for col_idx, text in sub_headers.items():
         _merge_and_style_header_block(
@@ -539,26 +600,21 @@ def build_health_report_excel(
             sla_val = gw.get("uptime_pct", 100.0)
         sla_val = round(float(sla_val), 1)
 
+        sd_life = gw.get("sd_life_pct", 100)
+        sd_st = gw.get("sd_health_status", "Good")
+
         row_values = [
             idx,
             gw.get("location") or gw.get("id"),
             gw.get("customer", "-"),
             gw.get("type", "SmartBox Putih"),
+            f"{gw.get('ram_avg', 0)}%",
+            f"{gw.get('cpu_avg', 0)}%",
+            f"{gw.get('temp_avg', 0)}°C",
+            f"{gw.get('sd_avg', 0)}%",
+            f"{sd_life}% ({sd_st})",
             gw.get("uptime_duration", "0m"),
             gw.get("downtime_duration", "0m"),
-            f"{gw.get('cpu_avg', 0)}%",
-            f"{gw.get('cpu_max', 0)}%",
-            gw.get("cpu_gt_80_duration", "-"),
-            f"{gw.get('ram_avg', 0)}%",
-            f"{gw.get('ram_max', 0)}%",
-            gw.get("ram_gt_80_duration", "-"),
-            f"{gw.get('sd_avg', 0)}%",
-            f"{gw.get('sd_max', 0)}%",
-            gw.get("sd_gt_90_duration", "-"),
-            gw.get("sd_health_status", "Good"),
-            f"{gw.get('sd_life_pct', 100)}%",
-            f"{gw.get('temp_avg', 45)}°C",
-            f"{gw.get('temp_max', 55)}°C",
             f"{sla_val}%",
         ]
 
@@ -569,19 +625,19 @@ def build_health_report_excel(
             if row_fill:
                 cell.fill = row_fill
 
-            if col_idx in [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]:
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-            else:
+            if col_idx == 2:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
 
-            if col_idx == 6:
+            if col_idx == 11:
                 down_str = str(val or "0m").strip()
                 if down_str not in ["0m", "0s", "0h 00m", "-"]:
                     cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_DANGER_TEXT)
-            elif col_idx == 20:
+            elif col_idx == 12:
                 try:
                     num_sla = float(str(val).replace("%", ""))
-                    if num_sla >= 99.5:
+                    if num_sla >= 98.0:
                         cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_SUCCESS_TEXT)
                     elif num_sla >= 95.0:
                         cell.font = Font(name=FONT_FAMILY, size=10, bold=True, color=COLOR_WARNING_TEXT)

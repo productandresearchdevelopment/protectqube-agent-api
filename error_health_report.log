@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "C:\Users\Qualita sofdev\Documents\Deni\QUALITA\agent-pqube\backend\app\api\v1\endpoints\monitoring.py", line 609, in get_health_report
+    report_data = health_report_service.get_report(
+TypeError: HealthReportService.get_report() got an unexpected keyword argument 'client'

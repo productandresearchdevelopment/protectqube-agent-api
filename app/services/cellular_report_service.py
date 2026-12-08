@@ -122,14 +122,20 @@ class CellularReportService:
         if sim_num == "N/A" or not sim_inserted:
             sim_num = "-"
 
-        modem_model = modem.get("model") or "Quectel EG95 LTE Cat 4"
+        raw_modem_model = str(modem.get("model") or "").strip()
+        if "tidak terdeteksi" in raw_modem_model.lower():
+            modem_model = "Not Detected"
+        elif raw_modem_model.upper() in ("", "N/A", "NONE", "-"):
+            modem_model = "-"
+        else:
+            modem_model = raw_modem_model
         provider_label = operator if (operator != "N/A" and sim_inserted) else "No SIM"
 
         ts_str = nms_payload.get("datetime_utc7") or datetime.now().strftime("%Y-%m-%d %H:%M:%S (UTC+7 / WIB)")
         clean_update = ts_str.split(" (")[0] if " (" in ts_str else ts_str[:16]
 
         if compute_sla:
-            sla = sla_calculator_service.calculate_device_sla(device_id, live_payload=nms_payload)
+            sla = sla_calculator_service.calculate_device_sla(device_id, live_payload=nms_payload, exclude_device_offline=True)
             up_str = sla.get("cpu_modem_uptime_str", sla["gateway_uptime_str"])
             off_str = sla.get("cpu_modem_offline_str", sla["gateway_offline_str"])
             sr = sla.get("cpu_modem_success_rate", sla["gateway_sla_pct"])
@@ -157,12 +163,13 @@ class CellularReportService:
             timeline_segments = sla["timeline_tracks"][0]["segments"] if sla.get("timeline_tracks") else []
             daily_breakdown = sla.get("daily_breakdown", [])
             daily_summary = sla.get("daily_summary")
-            success_rate_checks = f"({len(sla.get('cpu_trend', []))} / {len(sla.get('cpu_trend', []))} check)"
-            temp_range = (
-                f"(Min {sla['min_temp']}°C | Max {sla['max_temp']}°C)"
-                if sla.get("min_temp") is not None and sla.get("max_temp") is not None
-                else f"(Suhu {temp_c}°C)"
-            )
+            success_rate_checks = "Target: ≥ 98.0%"
+            if sla.get("min_temp") is not None and sla.get("max_temp") is not None and sla["min_temp"] != sla["max_temp"]:
+                temp_range = f"Min {sla['min_temp']}°C | Max {sla['max_temp']}°C"
+            elif modem_temp_res is not None:
+                temp_range = "High" if modem_temp_res >= 65 else ("Elevated" if modem_temp_res >= 50 else "Normal")
+            else:
+                temp_range = "-"
         else:
             up_str = "744h 00m"
             off_str = "0h 00m"
@@ -172,17 +179,17 @@ class CellularReportService:
             net_sr = 100.0
             cell_events = []
             events_count = 0
-            resp_ms_str = "42.0 ms" if sim_inserted else "-"
-            resp_ms = 42.0 if sim_inserted else None
-            modem_temp_res = int(round(modem_temp_val))
+            resp_ms_str = "-"
+            resp_ms = None
+            modem_temp_res = int(round(modem_temp_val)) if modem_temp_val is not None else None
             network_avg_rsrp = rsrp_val
             network_avg_temp = temp_c
             period_hours_str = "744.0 Hours"
             timeline_segments = []
             daily_breakdown = []
             daily_summary = None
-            success_rate_checks = "(31 / 31 check)"
-            temp_range = f"(Suhu {temp_c}°C)"
+            success_rate_checks = "Target: ≥ 98.0%"
+            temp_range = ("High" if modem_temp_res >= 65 else ("Elevated" if modem_temp_res >= 50 else "Normal")) if modem_temp_res is not None else "-"
 
         sla_cust = None
         try:
@@ -261,7 +268,11 @@ class CellularReportService:
             "sim_status": "Active" if sim_inserted else "Not Detected",
             "quota_main_gb": quota_gb,
             "quota_info": quota_info,
-            "ip_address": nms_payload.get("cellular_sim", {}).get("data_traffic", {}).get("cellular_ip") or "-",
+            "ip_address": (
+                "-"
+                if str(nms_payload.get("cellular_sim", {}).get("data_traffic", {}).get("cellular_ip") or "").strip().upper() in ("", "N/A", "NONE", "-")
+                else str(nms_payload.get("cellular_sim", {}).get("data_traffic", {}).get("cellular_ip")).strip()
+            ),
             "period": active_period,
             "period_hours": period_hours_str,
 
@@ -292,27 +303,98 @@ class CellularReportService:
             "raw_payload": nms_payload,
         }
 
+    @staticmethod
+    def _normalize_provider(raw_val: Optional[str]) -> str:
+        txt = str(raw_val or "").strip()
+        if not txt or txt.upper() in ("-", "N/A", "NONE", "UNKNOWN"):
+            return "-"
+        low = txt.lower()
+        if "no sim" in low or "not detected" in low:
+            return "No SIM"
+        if any(k in low for k in ("telkomsel", "tsel", "simpati", "kartu as", "halo", "51010", "by.u")):
+            return "Telkomsel"
+        if any(k in low for k in ("indosat", "im3", "ooredoo", "mentari", "tri", "hutchison", "51001", "51021", "51089")):
+            return "Indosat"
+        if any(k in low for k in ("xl", "axiata", "axis", "smartfren", "51011", "51008", "51009")):
+            return "XL Axiata"
+        return txt
+
+    @staticmethod
+    def _parse_duration_mins(dur_str: Optional[str]) -> float:
+        """Convert duration string like '34h 59m', '45m', '2d 3h' into numeric minutes for sorting."""
+        if not dur_str or str(dur_str).strip() in ("-", "N/A", "0m"):
+            return 0.0
+        import re
+        s = str(dur_str).lower()
+        total = 0.0
+        for val, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", s):
+            v = float(val)
+            if unit == "d":
+                total += v * 1440.0
+            elif unit == "h":
+                total += v * 60.0
+            elif unit == "m":
+                total += v
+            elif unit == "s":
+                total += v / 60.0
+        return total
+
     def get_report(
         self,
         search: Optional[str] = None,
         gateway_type: Optional[str] = None,
         provider: Optional[str] = None,
         location: Optional[str] = None,
+        client: Optional[str] = None,
         date_range: Optional[str] = None,
         page: int = 1,
         page_size: int = 10,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = "desc",
     ) -> Dict[str, Any]:
         """Filter & paginate 100% real fleet records for Cellular Report"""
         from app.services.sla_calculator_service import sla_calculator_service
+        from app.services.sla_report_service import sla_report_service
+
+        # Collect all available clients across the entire fleet (not just current page)
+        all_clients_set = set()
+        for g in self._live_gateways.values():
+            dev_id = g.get("raw_payload", {}).get("device_id") or g["table_item"].get("id")
+            c_val = (
+                sla_report_service._live_gateways.get(dev_id, {}).get("customer")
+                or g["table_item"].get("customer")
+                or g.get("raw_payload", {}).get("customer")
+            )
+            if c_val and c_val != "-":
+                all_clients_set.add(str(c_val).strip())
+        client_options = sorted(all_clients_set)
 
         # 1. Fast in-memory filtering first
         filtered = []
         for g in self._live_gateways.values():
             item = g["table_item"]
+            dev_id = g.get("raw_payload", {}).get("device_id") or item.get("id")
+            eff_client = (
+                sla_report_service._live_gateways.get(dev_id, {}).get("customer")
+                or item.get("customer")
+                or g.get("raw_payload", {}).get("customer")
+                or "-"
+            )
+            norm_prov = self._normalize_provider(item.get("provider"))
 
             if search:
                 q = search.lower().strip()
-                if not (q in item["id"].lower() or q in item["location"].lower() or q in item.get("sim_number", "").lower()):
+                if not (
+                    q in item["id"].lower()
+                    or q in item["location"].lower()
+                    or q in item.get("sim_number", "").lower()
+                    or q in norm_prov.lower()
+                    or q in str(eff_client).lower()
+                ):
+                    continue
+
+            if client and client not in ["All Clients", "Semua Client", "All", "Semua", "all"]:
+                if str(eff_client).strip().lower() != client.strip().lower():
                     continue
 
             if gateway_type and gateway_type not in ["Semua Tipe", "All", "All Types", "Semua"]:
@@ -320,7 +402,7 @@ class CellularReportService:
                     continue
 
             if provider and provider not in ["Semua Provider", "All", "All Providers", "Semua"]:
-                if provider.lower() not in item.get("provider", "").lower():
+                if provider.lower() not in norm_prov.lower():
                     continue
 
             if location and location not in ["Semua Lokasi", "All", "All Locations", "Semua"]:
@@ -335,16 +417,17 @@ class CellularReportService:
         start_idx = (page - 1) * page_size
         end_idx = min(start_idx + page_size, total_items)
 
-        sliced_gateways = filtered[start_idx:end_idx]
-
-        # 1. Batch preload alerts for all devices on this page in ONE single SQL query
-        page_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["table_item"].get("id") for g in sliced_gateways]
         req_dr = date_range or get_default_period_str()
+        use_global_sort = bool(sort_by and str(sort_by).strip())
+        target_gateways = filtered if use_global_sort else filtered[start_idx:end_idx]
+
+        # 1. Batch preload alerts for target devices in ONE single SQL query
+        page_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["table_item"].get("id") for g in target_gateways]
         preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(page_dev_ids, date_range_str=req_dr)
 
-        # 2. Calculate authentic SLA ONLY for the active page slice (fast in-memory, no N+1 history queries)
-        items_slice = []
-        for idx, g in enumerate(sliced_gateways, start=start_idx + 1):
+        # 2. Calculate authentic SLA for target devices (fast in-memory, no N+1 history queries)
+        items_computed = []
+        for idx, g in enumerate(target_gateways, start=1 if use_global_sort else start_idx + 1):
             item = dict(g["table_item"])
             item["no"] = idx
             dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
@@ -354,6 +437,7 @@ class CellularReportService:
                 date_range_str=req_dr,
                 skip_history_rows=True,
                 preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                exclude_device_offline=True,
             )
             item["cpu_modem_uptime"] = sla["gateway_uptime_str"]
             item["cpu_modem_offline"] = sla["gateway_offline_str"]
@@ -365,8 +449,9 @@ class CellularReportService:
             net_sr = float(item["network_success_rate"])
             item["sla"] = round((cpu_sr + net_sr) / 2.0, 1)
             cell_events_r = [ev for ev in sla.get("trouble_events", []) if ev.get("metric") in ["cpu_modem", "cellular"] or ev.get("category") in ["CPU - Modem", "Seluler / Network", "Cellular Network", "Cellular"]]
-            item["network_avg_rsrp"] = sla.get("avg_rsrp", item.get("network_avg_rsrp", -85))
-            item["modem_temp"] = sla.get("avg_temp", item.get("modem_temp", 42))
+            item["network_avg_rsrp"] = sla.get("avg_rsrp") if sla.get("avg_rsrp") is not None else item.get("network_avg_rsrp")
+            item["modem_temp"] = sla.get("avg_temp") if sla.get("avg_temp") is not None else item.get("modem_temp")
+            item["provider"] = self._normalize_provider(item.get("provider"))
             item["trouble_events_count"] = len(cell_events_r)
             try:
                 from app.services.cellular_service import cellular_service
@@ -378,6 +463,7 @@ class CellularReportService:
                     if c_item.get("sim_status") in ("Not Detected", "No SIM"):
                         item["sim_status"] = "Not Detected"
                         item["provider"] = "No SIM"
+                        item["network_avg_rsrp"] = None
             except Exception:
                 pass
             try:
@@ -389,10 +475,53 @@ class CellularReportService:
                     item["customer"] = g.get("raw_payload", {}).get("customer") or "-"
             except Exception:
                 pass
-            items_slice.append(item)
+            items_computed.append(item)
+
+        if use_global_sort:
+            is_desc = str(sort_dir or "desc").lower() == "desc"
+            s_col = str(sort_by).strip().lower()
+
+            def _sort_val(it: Dict[str, Any]):
+                if s_col == "location":
+                    return (0, str(it.get("location") or "").lower())
+                if s_col == "modem_temp":
+                    v = it.get("modem_temp")
+                    return (1, 0.0) if v is None else (0, float(v))
+                if s_col == "cpu_modem_uptime":
+                    return (0, self._parse_duration_mins(it.get("cpu_modem_uptime")))
+                if s_col == "cpu_modem_offline":
+                    return (0, self._parse_duration_mins(it.get("cpu_modem_offline")))
+                if s_col == "cpu_modem_success_rate":
+                    return (0, float(it.get("cpu_modem_success_rate") or 0.0))
+                if s_col == "network_uptime":
+                    return (0, self._parse_duration_mins(it.get("network_uptime")))
+                if s_col == "network_offline":
+                    return (0, self._parse_duration_mins(it.get("network_offline")))
+                if s_col == "network_success_rate":
+                    return (0, float(it.get("network_success_rate") or 0.0))
+                if s_col == "network_avg_rsrp":
+                    v = it.get("network_avg_rsrp")
+                    if v is None or v == 0:
+                        return (1, 0.0)
+                    return (0, float(v))
+                if s_col == "sla":
+                    return (0, float(it.get("sla") or 0.0))
+                return (0, str(it.get("location") or "").lower())
+
+            # Keep None/missing values always at bottom regardless of asc/desc
+            valid_items = [it for it in items_computed if _sort_val(it)[0] == 0]
+            null_items = [it for it in items_computed if _sort_val(it)[0] == 1]
+            valid_items.sort(key=lambda it: _sort_val(it)[1], reverse=is_desc)
+            sorted_all = valid_items + null_items
+            items_slice = sorted_all[start_idx:end_idx]
+            for i, it in enumerate(items_slice, start=start_idx + 1):
+                it["no"] = i
+        else:
+            items_slice = items_computed
 
         return {
             "gateways": items_slice,
+            "client_options": client_options,
             "pagination": {
                 "total_items": total_items,
                 "total_pages": total_pages,
@@ -409,6 +538,7 @@ class CellularReportService:
         gateway_type: Optional[str] = None,
         provider: Optional[str] = None,
         location: Optional[str] = None,
+        client: Optional[str] = None,
         date_range: Optional[str] = None,
     ) -> str:
         """Export real report data to CSV string format"""
@@ -417,6 +547,7 @@ class CellularReportService:
             gateway_type=gateway_type,
             provider=provider,
             location=location,
+            client=client,
             date_range=date_range,
             page=1,
             page_size=1000,
@@ -426,20 +557,23 @@ class CellularReportService:
         writer = csv.writer(output)
 
         writer.writerow([
-            "No", "Gateway ID", "Location", "Type", "Modem", "Provider", "SIM Number", "Remaining Quota (GB)",
-            "CPU-Modem Uptime", "CPU-Modem Offline", "CPU-Modem Success Rate (%)", "CPU-Modem Response (ms)",
-            "Network Uptime", "Network Offline", "Network Success Rate (%)",
-            "Avg RSRP (dBm)", "Avg Temperature (C)", "Incident Count", "Last Seen",
+            "No", "Device ID", "Location", "Client", "Type", "Avg Temperature (C)",
+            "CPU-Modem Uptime", "CPU-Modem Downtime", "CPU-Modem Success Rate (%)",
+            "Network Uptime", "Network Downtime", "Network Success Rate (%)",
+            "Avg RSRP (dBm)", "UPTIME (%)",
         ])
 
         for g in data["gateways"]:
+            raw_t = str(g.get("type") or "-")
+            t_lbl = "SmartBox Black" if "hitam" in raw_t.lower() else ("SmartBox White" if "putih" in raw_t.lower() else raw_t)
+            temp_v = g.get("modem_temp") if g.get("modem_temp") is not None else g.get("network_avg_temp")
             writer.writerow([
-                g["no"], g["id"], g["location"], g["type"], g["modem"], g["provider"], g["sim_number"],
-                g.get("quota_remaining_gb") if g.get("quota_remaining_gb") is not None else "-",
+                g["no"], g["id"], g["location"], g.get("customer", "-"), t_lbl,
+                temp_v if temp_v is not None else "-",
                 g["cpu_modem_uptime"], g["cpu_modem_offline"], g["cpu_modem_success_rate"],
-                f"{g['cpu_modem_avg_resp_ms']} ms" if g.get("cpu_modem_avg_resp_ms") is not None else "-",
-                g["network_uptime"], g["network_offline"], g.get("network_success_rate", 99.0),
-                g["network_avg_rsrp"], g["network_avg_temp"], g["trouble_events_count"], g["trouble_last_offline"],
+                g["network_uptime"], g["network_offline"], g.get("network_success_rate") if g.get("network_success_rate") is not None else "-",
+                g["network_avg_rsrp"] if g.get("network_avg_rsrp") is not None else "-",
+                g.get("sla") if g.get("sla") is not None else "-",
             ])
 
         return output.getvalue()
@@ -450,7 +584,10 @@ class CellularReportService:
         gateway_type: Optional[str] = None,
         provider: Optional[str] = None,
         location: Optional[str] = None,
+        client: Optional[str] = None,
         date_range: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = None,
     ) -> io.BytesIO:
         """Export real Cellular report data to Excel (.xlsx) format"""
         from app.utils.export.excel_helper import build_cellular_report_excel
@@ -459,9 +596,12 @@ class CellularReportService:
             gateway_type=gateway_type,
             provider=provider,
             location=location,
+            client=client,
             date_range=date_range,
             page=1,
             page_size=5000,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
         )
         return build_cellular_report_excel(
             gateways=report.get("gateways", []),
@@ -501,6 +641,13 @@ class CellularReportService:
             from datetime import timezone, timedelta
             from app.services.sla_calculator_service import GAP_THRESHOLD_SECONDS, WIB
             detail = dict(target_gdata["detail_item"])
+            from app.services.sla_report_service import sla_report_service
+            detail["customer"] = (
+                sla_report_service._live_gateways.get(target_gid, {}).get("customer")
+                or target_gdata.get("table_item", {}).get("customer")
+                or target_gdata.get("raw_payload", {}).get("customer")
+                or "-"
+            )
             req_dr = date_range or get_default_period_str()
             detail["period"] = req_dr
             raw_pl = target_gdata.get("raw_payload")
@@ -516,6 +663,7 @@ class CellularReportService:
                 live_payload=raw_pl,
                 date_range_str=req_dr,
                 skip_history_rows=True,
+                exclude_device_offline=True,
             )
             detail["period_hours"] = sla["period_hours_str"]
             detail["cpu_modem_uptime"] = sla.get("cpu_modem_uptime_str", sla["gateway_uptime_str"])
@@ -523,23 +671,38 @@ class CellularReportService:
             detail["cpu_modem_offline"] = sla.get("cpu_modem_offline_str", sla["gateway_offline_str"])
             detail["cpu_modem_offline_pct"] = f"{round(100.0 - sla.get('cpu_modem_success_rate', sla['gateway_sla_pct']), 1)}%"
             detail["success_rate"] = f"{sla.get('cpu_modem_success_rate', sla['gateway_sla_pct'])}%"
+            detail["success_rate_checks"] = "Target: ≥ 98.0%"
+            detail["provider"] = self._normalize_provider(detail.get("provider"))
+            raw_m = str(detail.get("modem") or "").strip()
+            if "tidak terdeteksi" in raw_m.lower():
+                detail["modem"] = "Not Detected"
+            elif raw_m.upper() in ("", "N/A", "NONE"):
+                detail["modem"] = "-"
+            raw_ip = str(detail.get("ip_address") or "").strip()
+            if raw_ip.upper() in ("", "N/A", "NONE"):
+                detail["ip_address"] = "-"
+            avg_rsrp_v = sla.get("avg_rsrp")
+            avg_temp_v = sla.get("avg_temp")
             if is_gw_offline:
-                # Do not wipe avg_rsrp and avg_modem_temp! Preserve last known / historical average:
                 detail["sim_status"] = detail.get("sim_status") or "Ready"
                 detail["avg_response_time"] = f"{sla.get('avg_ping')} ms" if sla.get("avg_ping") is not None else "-"
-                detail["avg_rsrp"] = f"{sla.get('avg_rsrp', -85)} dBm"
-                detail["avg_modem_temp"] = f"{sla.get('avg_temp', 42)}°C"
-                if sla.get("min_temp") is not None and sla.get("max_temp") is not None:
-                    detail["temp_range"] = f"(Min {sla['min_temp']}°C | Max {sla['max_temp']}°C)"
+                detail["avg_rsrp"] = f"{avg_rsrp_v} dBm" if avg_rsrp_v is not None and avg_rsrp_v != 0 else "-"
+                detail["avg_modem_temp"] = f"{avg_temp_v}°C" if avg_temp_v is not None else "-"
+                if sla.get("min_temp") is not None and sla.get("max_temp") is not None and sla["min_temp"] != sla["max_temp"]:
+                    detail["temp_range"] = f"Min {sla['min_temp']}°C | Max {sla['max_temp']}°C"
                 else:
                     detail["temp_range"] = "Last Recorded"
             else:
                 if sla.get("avg_ping") is not None:
                     detail["avg_response_time"] = f"{sla['avg_ping']} ms"
-                detail["avg_rsrp"] = f"{sla.get('avg_rsrp', -85)} dBm"
-                detail["avg_modem_temp"] = f"{sla.get('avg_temp', 42)}°C"
-                if sla.get("min_temp") is not None and sla.get("max_temp") is not None:
-                    detail["temp_range"] = f"(Min {sla['min_temp']}°C | Max {sla['max_temp']}°C)"
+                detail["avg_rsrp"] = f"{avg_rsrp_v} dBm" if avg_rsrp_v is not None and avg_rsrp_v != 0 else "-"
+                detail["avg_modem_temp"] = f"{avg_temp_v}°C" if avg_temp_v is not None else "-"
+                if sla.get("min_temp") is not None and sla.get("max_temp") is not None and sla["min_temp"] != sla["max_temp"]:
+                    detail["temp_range"] = f"Min {sla['min_temp']}°C | Max {sla['max_temp']}°C"
+                elif avg_temp_v is not None:
+                    detail["temp_range"] = "High" if avg_temp_v >= 65 else ("Elevated" if avg_temp_v >= 50 else "Normal")
+                else:
+                    detail["temp_range"] = "-"
             detail["network_uptime"] = sla.get("network_uptime_str", sla["cellular_uptime_str"])
             detail["network_uptime_pct"] = f"{sla.get('network_success_rate', sla['cellular_sla_pct'])}%"
             detail["network_offline"] = sla.get("network_offline_str", sla["cellular_offline_str"])
@@ -557,15 +720,17 @@ class CellularReportService:
                             break
                 cell_item = cell_live.get("item", {})
 
-                is_cpu_down = cell_item.get("cpu_modem") in ("Not Connected", "No Response")
-                is_sim_down = cell_item.get("sim_status") in ("Not Detected", "No SIM")
+                is_cpu_down = (not is_gw_offline) and cell_item.get("cpu_modem") in ("Not Connected", "No Response")
+                is_sim_down = (not is_gw_offline) and cell_item.get("sim_status") in ("Not Detected", "No SIM")
 
                 if is_cpu_down:
                     detail["cpu_modem"] = cell_item.get("cpu_modem")
-                    detail["modem"] = "Not Detected"
+                    if not is_gw_offline:
+                        detail["modem"] = "Not Detected"
                 if is_sim_down:
                     detail["sim_status"] = "Not Detected"
                     detail["provider"] = "No SIM"
+                    detail["avg_rsrp"] = "-"
 
                 now_dt = datetime.now(timezone.utc).astimezone(WIB)
                 today_iso = now_dt.strftime("%Y-%m-%d")
@@ -627,10 +792,10 @@ class CellularReportService:
                             "metric": "cpu_modem",
                             "date_str": today_iso,
                             "day_downtime_minutes": float(dur_m),
-                            "title": "Modem USB Port Communication Lost ([MODEM-CPU: TERPUTUS])",
-                            "description": "Modem USB Port Communication Lost ([MODEM-CPU: TERPUTUS])",
-                            "cause": "Serial USB port /dev/ttyUSB disconnected from CPU. Gateway lost serial communication with Quectel Modem.",
-                            "reason": "Serial USB port /dev/ttyUSB disconnected from CPU. Gateway lost serial communication with Quectel Modem.",
+                            "title": "Modem USB Port Communication Lost (CPU–Modem Disconnected)",
+                            "description": "Modem USB Port Communication Lost (CPU–Modem Disconnected)",
+                            "cause": "Serial USB port /dev/ttyUSB disconnected from CPU. Device lost serial communication with Quectel Modem.",
+                            "reason": "Serial USB port /dev/ttyUSB disconnected from CPU. Device lost serial communication with Quectel Modem.",
                             "status": "Active",
                             "telemetry_history_id": None,
                             "_raw_dt": st_dt,
@@ -697,6 +862,204 @@ class CellularReportService:
             "timeline": [],
             "trouble_events": [],
         }
+
+    def get_incident_evidence(
+        self,
+        gateway_id: str,
+        start_time: str,
+        end_time: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetch real telemetry snapshot & timestamped system logs around a specific incident window."""
+        from datetime import timezone, timedelta
+        from app.core.database import SessionLocal
+        from app.models.gateway_models import Device, GatewayTelemetryHistory
+        from app.services.sla_calculator_service import WIB
+
+        def _parse_wib(ts_str: Optional[str]) -> Optional[datetime]:
+            if not ts_str:
+                return None
+            clean = str(ts_str).strip()
+            if len(clean) >= 19 and clean[4] == "-":
+                try:
+                    return datetime.strptime(clean[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB)
+                except Exception:
+                    return None
+            return None
+
+        st_wib = _parse_wib(start_time)
+        en_wib = _parse_wib(end_time) or (st_wib + timedelta(minutes=5) if st_wib else None)
+        if not st_wib:
+            return {"snapshot": None, "system_logs": []}
+
+        # Query window: [start - 15m, end + 10m] in naive UTC
+        win_s_utc = (st_wib - timedelta(minutes=15)).astimezone(timezone.utc).replace(tzinfo=None)
+        win_e_utc = (en_wib + timedelta(minutes=10)).astimezone(timezone.utc).replace(tzinfo=None)
+        log_s_wib = st_wib - timedelta(minutes=2)
+        log_e_wib = en_wib + timedelta(minutes=2)
+
+        db = SessionLocal()
+        try:
+            dev = (
+                db.query(Device)
+                .filter(Device.name == gateway_id)
+                .first()
+            )
+            if not dev:
+                return {"snapshot": None, "system_logs": []}
+
+            rows = (
+                db.query(GatewayTelemetryHistory)
+                .filter(
+                    GatewayTelemetryHistory.device_id == dev.id,
+                    GatewayTelemetryHistory.deleted_at.is_(None),
+                    GatewayTelemetryHistory.recorded_at >= win_s_utc,
+                    GatewayTelemetryHistory.recorded_at <= win_e_utc,
+                )
+                .order_by(GatewayTelemetryHistory.recorded_at.asc())
+                .limit(20)
+                .all()
+            )
+
+            # Fallback: if no rows in window (e.g. device was offline), get last telemetry before start_time
+            if not rows:
+                st_utc = st_wib.astimezone(timezone.utc).replace(tzinfo=None)
+                last_row = (
+                    db.query(GatewayTelemetryHistory)
+                    .filter(
+                        GatewayTelemetryHistory.device_id == dev.id,
+                        GatewayTelemetryHistory.deleted_at.is_(None),
+                        GatewayTelemetryHistory.recorded_at <= st_utc,
+                    )
+                    .order_by(GatewayTelemetryHistory.recorded_at.desc())
+                    .first()
+                )
+                if last_row:
+                    rows = [last_row]
+
+            snapshot = None
+            evidence_summary = None
+            seen_logs = set()
+            matched_logs = []
+
+            # Pick the telemetry row closest to start_time:
+            # 1) prefer a row inside [start_time, end_time] that actually shows the fault,
+            # 2) otherwise pick the last row <= start_time
+            best_row = None
+            for r in rows:
+                r_wib = r.recorded_at.replace(tzinfo=timezone.utc).astimezone(WIB) if r.recorded_at.tzinfo is None else r.recorded_at.astimezone(WIB)
+                if st_wib <= r_wib <= en_wib:
+                    best_row = r
+                    break
+            if not best_row:
+                for r in rows:
+                    r_wib = r.recorded_at.replace(tzinfo=timezone.utc).astimezone(WIB) if r.recorded_at.tzinfo is None else r.recorded_at.astimezone(WIB)
+                    if r_wib <= st_wib:
+                        best_row = r
+            if not best_row and rows:
+                best_row = rows[0]
+
+            if best_row:
+                pl = best_row.raw_payload or {}
+                r_wib = best_row.recorded_at.replace(tzinfo=timezone.utc).astimezone(WIB) if best_row.recorded_at.tzinfo is None else best_row.recorded_at.astimezone(WIB)
+                sim_info = pl.get("cellular_sim", {}) or {}
+                sig_info = sim_info.get("signal", {}) or {}
+                traffic_info = sim_info.get("data_traffic", {}) or {}
+                modem_info = pl.get("modem_usb", {}) or {}
+                hw_conn = pl.get("hardware_connections", {}) or {}
+                gw_sys = pl.get("gateway_system", {}) or {}
+                cpu_info = gw_sys.get("cpu", {}) or {}
+
+                csq = sig_info.get("csq") if sig_info.get("csq") is not None else best_row.signal_csq
+                rsrp = sig_info.get("rssi_dbm")
+                if rsrp is None and csq is not None and 0 < csq <= 31:
+                    rsrp = -113 + (2 * int(csq))
+
+                modem_usb_raw = (hw_conn.get("modem_usb", {}) or {}).get("status") or ("CONNECTED" if modem_info.get("connected") else "DISCONNECTED")
+                sim_raw = (hw_conn.get("cellular_sim", {}) or {}).get("status") or ("CONNECTED" if sim_info.get("sim_inserted") else "NOT_DETECTED")
+                data_flow_raw = (hw_conn.get("cellular_data_flow", {}) or {}).get("status") or "-"
+                prov_clean = self._normalize_provider(sim_info.get("operator") or "-")
+                ip_raw = traffic_info.get("cellular_ip") or "-"
+                ip_val = "-" if str(ip_raw).strip().upper() in ("", "N/A", "NONE", "-") else str(ip_raw).strip()
+                rsrp_str = f"{rsrp} dBm" if rsrp is not None else "-"
+                ports = [p for p in (modem_info.get("serial_ports") or []) if p.get("exists")]
+                iface_raw = traffic_info.get("interface") or (modem_info.get("service_status", {}) or {}).get("cellular_interface") or "ppp0"
+                iface = "-" if str(iface_raw).strip().upper() in ("", "NONE", "N/A") else str(iface_raw).strip()
+                raw_modem_model = str(modem_info.get("model") or "-").strip()
+                modem_model_clean = "Not Detected" if "tidak terdeteksi" in raw_modem_model.lower() or raw_modem_model in ("", "N/A", "None") else raw_modem_model
+
+                modem_usb_label = "Connected" if str(modem_usb_raw).upper() == "CONNECTED" else "Disconnected"
+                sim_label = "Active" if str(sim_raw).upper() in ("CONNECTED", "ACTIVE") else "Not Detected"
+                data_flow_label = "Connected" if str(data_flow_raw).upper() == "CONNECTED" else "Disconnected"
+
+                snapshot = {
+                    "recorded_at": r_wib.strftime("%d %b %Y %H:%M:%S WIB"),
+                    "modem_usb": modem_usb_label,
+                    "sim_status": sim_label,
+                    "provider": prov_clean,
+                    "data_flow": data_flow_label,
+                    "csq": csq,
+                    "rsrp_dbm": rsrp_str,
+                    "ip_address": ip_val,
+                    "ping_ms": f"{round(float(traffic_info['ping_ms']), 1)} ms" if traffic_info.get("ping_ms") is not None else "-",
+                    "cpu_temp": f"{round(float(cpu_info['temperature_c']), 1)}°C" if cpu_info.get("temperature_c") is not None else "-",
+                }
+
+                # Build 1-line real structured evidence (matching Cellular Menu style — zero made-up prose)
+                if modem_usb_label != "Connected":
+                    evidence_summary = (
+                        f"USB modem port disconnected (serial_ports: {len(ports)}, modem: {modem_model_clean}) "
+                        f"· Recorded at {snapshot['recorded_at']}"
+                    )
+                elif sim_label != "Active":
+                    evidence_summary = (
+                        f"SIM card not detected in modem tray (modem: {modem_model_clean}) "
+                        f"· Recorded at {snapshot['recorded_at']}"
+                    )
+                else:
+                    csq_part = f"CSQ {csq}" if csq is not None else "CSQ -"
+                    evidence_summary = (
+                        f"Cellular data flow {data_flow_label} (interface: {iface}, IP: {ip_val}, signal: {rsrp_str} / {csq_part}, provider: {prov_clean}) "
+                        f"· Recorded at {snapshot['recorded_at']}"
+                    )
+
+            # Collect ONLY cellular/modem-relevant system log lines inside [start - 1m, end + 1m] (strict whitelist!)
+            log_s_strict = st_wib - timedelta(minutes=1)
+            log_e_strict = en_wib + timedelta(minutes=1)
+            for r in rows:
+                pl = r.raw_payload or {}
+                raw_logs = pl.get("recent_system_logs") or []
+                if isinstance(raw_logs, str):
+                    raw_logs = raw_logs.strip().split("\n")
+                for line in raw_logs:
+                    s_line = str(line).strip()
+                    if not s_line or s_line in seen_logs:
+                        continue
+                    low = s_line.lower()
+                    # Strict whitelist: ONLY cellular / modem / internet / ppp / sim / csq lines
+                    if not any(k in low for k in ("ppp", "seluler", "modem", "sim", "csq", "internet", "ttyusb", "quectel")):
+                        continue
+                    # Never include heartbeat summary dumps or unrelated NVR/power/storage lines
+                    if any(skip in low for skip in ("harddisk", "nvr", "kamera", "camera", "adaptor", "undervoltage", "kapasitas partisi", "flash storage", "zigbee")):
+                        continue
+                    if s_line.startswith("[") and len(s_line) >= 21 and s_line[5] == "-":
+                        l_dt = _parse_wib(s_line[1:20])
+                        if l_dt and (l_dt < log_s_strict or l_dt > log_e_strict):
+                            continue
+                    seen_logs.add(s_line)
+                    is_err = any(k in low for k in ("terputus", "tidak terdeteksi", "csq 99", "tidak memiliki koneksi", "belum aktif", "timeout", "not detected", "no sim", "[err", "[crit", "disconnected", "fail"))
+                    matched_logs.append({
+                        "line": s_line,
+                        "is_error": is_err,
+                    })
+
+            matched_logs.sort(key=lambda x: x["line"][:21])
+            return {
+                "evidence_summary": evidence_summary,
+                "snapshot": snapshot,
+                "system_logs": matched_logs[:8],
+            }
+        finally:
+            db.close()
 
 
 cellular_report_service = CellularReportService()

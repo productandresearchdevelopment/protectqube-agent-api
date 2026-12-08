@@ -48,6 +48,7 @@ class SLAReportItem(BaseModel):
 class SLAReportSummary(BaseModel):
     total_gateways: int
     total_locations: int = 0
+    inactive_devices_count: int = 0
     device_online_count: int = 0
     device_offline_count: int = 0
     total_cameras: int = 0
@@ -62,9 +63,9 @@ class SLAReportSummary(BaseModel):
     avg_network_uptime: float
     total_incidents: int = 0
     mttr_minutes: float = 0.0
-    mttr_formatted: str = "0 menit"
+    mttr_formatted: str = "0m"
     mtbf_hours: float = 0.0
-    mtbf_formatted: str = "0 jam"
+    mtbf_formatted: str = "0h"
     meet_sla_count: int
     breach_sla_count: int
     meet_sla_percent: float

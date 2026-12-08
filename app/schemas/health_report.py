@@ -48,6 +48,7 @@ class ReportPaginationInfo(BaseModel):
 class HealthReportData(BaseModel):
     gateways: List[HealthReportItem]
     pagination: ReportPaginationInfo
+    client_options: Optional[List[str]] = []
 
 
 class HealthReportResponse(BaseModel):
@@ -58,6 +59,8 @@ class HealthReportResponse(BaseModel):
 class HealthTrendPoint(BaseModel):
     date: str
     value: float
+    peak: Optional[float] = None
+    min: Optional[float] = None
     time: Optional[str] = None
     day: Optional[int] = None
     date_key: Optional[str] = None
@@ -97,6 +100,8 @@ class HealthTimelineTrack(BaseModel):
 class HealthReportGatewayDetail(BaseModel):
     id: str
     status: Optional[str] = "Online"
+    is_offline: Optional[bool] = False
+    customer: Optional[str] = "-"
     location: Optional[str] = "-"
     type: Optional[str] = "SmartBox Hitam"
     cpu_spec: Optional[str] = "-"
@@ -110,9 +115,9 @@ class HealthReportGatewayDetail(BaseModel):
     uptime_pct: Optional[str] = "0%"
     downtime_duration: Optional[str] = "0m"
     downtime_pct: Optional[str] = "0%"
-    sla_target: Optional[str] = "99.5%"
+    sla_target: Optional[str] = "98.0%"
     sla_target_hours: Optional[str] = "-"
-    sla_status: Optional[str] = "Met"
+    sla_status: Optional[str] = "Achieved"
     sla_downtime_allowed: Optional[str] = "-"
     cpu_avg: Optional[Union[int, float]] = 0
     cpu_max: Optional[Union[int, float]] = 0
@@ -127,6 +132,7 @@ class HealthReportGatewayDetail(BaseModel):
     cpu_trend: Optional[List[HealthTrendPoint]] = []
     ram_trend: Optional[List[HealthTrendPoint]] = []
     sd_trend: Optional[List[HealthTrendPoint]] = []
+    temp_trend: Optional[List[HealthTrendPoint]] = []
     timeline_tracks: Optional[List[HealthTimelineTrack]] = []
     events: Optional[List[HealthReportEvent]] = []
     daily_breakdown: Optional[List[DailySlaRecord]] = None

@@ -15,6 +15,7 @@ from reportlab.platypus import (
     TableStyle,
     KeepTogether,
     HRFlowable,
+    PageBreak,
 )
 from reportlab.graphics.shapes import Drawing, Rect, String, Circle, Group
 from reportlab.pdfgen import canvas
@@ -64,8 +65,11 @@ class NumberedCanvas(canvas.Canvas):
 
         # Running Header (pages > 1)
         if self._pageNumber > 1:
-            self.drawString(36, 810, "ProtectQube AIOps — Gateway Telemetry & SLA Diagnostic Report")
-            self.drawRightString(A4[0] - 36, 810, datetime.now(WIB).strftime("%Y-%m-%d"))
+            hdr_title = getattr(getattr(self, "_doc", None), "info", None)
+            doc_t = getattr(hdr_title, "title", None) if hdr_title else None
+            left_hdr = f"ProtectQube AIOps  ·  {doc_t}" if doc_t and doc_t != "untitled" else "ProtectQube AIOps — Telemetry Performance Report"
+            self.drawString(36, 810, left_hdr[:95])
+            self.drawRightString(A4[0] - 36, 810, datetime.now(WIB).strftime("%d %b %Y"))
             self.setStrokeColor(BORDER_COLOR)
             self.setLineWidth(0.5)
             self.line(36, 804, A4[0] - 36, 804)
@@ -84,7 +88,7 @@ def _get_base_styles():
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle("ReportTitle", fontName="Helvetica-Bold", fontSize=14, leading=17, textColor=DARK_COLOR))
     styles.add(ParagraphStyle("ReportSubtitle", fontName="Helvetica", fontSize=8.5, leading=11, textColor=MUTED_COLOR))
-    styles.add(ParagraphStyle("SectionHeader", fontName="Helvetica-Bold", fontSize=10, leading=13, textColor=PRIMARY_COLOR, spaceBefore=6, spaceAfter=3))
+    styles.add(ParagraphStyle("SectionHeader", fontName="Helvetica-Bold", fontSize=10, leading=13, textColor=PRIMARY_COLOR, spaceBefore=6, spaceAfter=3, keepWithNext=True))
     styles.add(ParagraphStyle("BodySmall", fontName="Helvetica", fontSize=8, leading=10, textColor=DARK_COLOR))
     styles.add(ParagraphStyle("BodySmallMuted", fontName="Helvetica", fontSize=7.5, leading=9.5, textColor=MUTED_COLOR))
     styles.add(ParagraphStyle("TableCell", fontName="Helvetica", fontSize=7.5, leading=9.5, textColor=DARK_COLOR))
@@ -646,7 +650,395 @@ def _build_daily_recording_table(
     return flowables
 
 
-# ─── 1. DVR Detail PDF Builder ───────────────────────────────────────────────
+# ─── 1. DVR Detail PDF Builder (Pixel-Aligned Executive Layout) ────────────────
+
+def _clean_dvr_incident_label(ev: Dict[str, Any]) -> str:
+    raw = str(ev.get("title") or ev.get("description") or ev.get("cause") or "").strip()
+    low = raw.lower()
+    m = str(ev.get("metric") or "").lower()
+    if m == "cpu_dvr" or "cpu to nvr" in low or "nvr: offline" in low or "nvr disconnected" in low:
+        return "CPU to NVR Disconnected"
+    cam_m = re.search(r"\b(?:camera|kamera|ch)\s*#?\s*0*(\d+)\b", raw, re.IGNORECASE)
+    cam_prefix = f"Camera #{cam_m.group(1)} · " if cam_m else ""
+    if "no video" in low or "signal loss" in low or "kamera offline" in low or "camera offline" in low:
+        return f"{cam_prefix}Camera Signal Loss"
+    if "stalled" in low or "macet" in low or "not_record" in low or "recording stopped" in low or "tidak merekam" in low:
+        return f"{cam_prefix}Video Recording Stopped"
+    clean = re.sub(r"\bKamera\b", "Camera", raw, flags=re.IGNORECASE)
+    clean = re.sub(r"\s+for\s+\d+h\s*\d+m|\s+for\s+\d+h|\s+for\s+\d+m", "", clean, flags=re.IGNORECASE).strip()
+    return clean or "DVR Disturbance"
+
+
+def _build_dvr_bar_chart(
+    period_str: str,
+    daily_breakdown: List[Dict[str, Any]],
+    metric_key: str,
+    title: str,
+    content_w: float,
+):
+    """Pixel-aligned proportional green/red Daily Uptime & Downtime bar chart for DVR PDF."""
+    start_day, end_day, days_in_month, month_str = _parse_period_days(period_str)
+    now = datetime.now(WIB)
+    today_day = now.day if now.strftime("%b %Y") == month_str else -1
+    bd_map = {int(r.get("day", 0)): r for r in daily_breakdown if r.get("day") is not None}
+
+    W = float(content_w)
+    H = 90.0
+    d = Drawing(W, H)
+    d.hAlign = "LEFT"
+
+    d.add(Rect(0.3, 0.3, W - 0.6, H - 0.6, fillColor=colors.white, strokeColor=BORDER_COLOR, strokeWidth=0.6, rx=4, ry=4))
+
+    y_top = H - 14.5
+    d.add(String(10, y_top, f"{title}  ({month_str})", fontName="Helvetica-Bold", fontSize=8, fillColor=DARK_COLOR))
+
+    d.add(Circle(W - 142, y_top + 2.5, 2.6, fillColor=colors.HexColor("#10B981"), strokeColor=None))
+    d.add(String(W - 136, y_top, "Uptime", fontName="Helvetica", fontSize=6.8, fillColor=MUTED_COLOR))
+    d.add(Circle(W - 96, y_top + 2.5, 2.6, fillColor=colors.HexColor("#EF4444"), strokeColor=None))
+    d.add(String(W - 90, y_top, "Downtime", fontName="Helvetica", fontSize=6.8, fillColor=MUTED_COLOR))
+    d.add(Circle(W - 42, y_top + 2.5, 2.6, fillColor=colors.HexColor("#2563EB"), strokeColor=None))
+    d.add(String(W - 36, y_top, "Today", fontName="Helvetica", fontSize=6.8, fillColor=MUTED_COLOR))
+
+    d.add(Rect(10, H - 21.5, W - 20, 0.5, fillColor=colors.HexColor("#F1F5F9"), strokeColor=None))
+
+    x_left = 10.0
+    avail_w = W - 20.0
+    slot_w = avail_w / float(days_in_month)
+    bar_w = max(6.0, slot_w - 2.8)
+    y_num = H - 33.5
+    bar_bottom = 9.0
+    bar_h = 41.0
+
+    for day in range(1, days_in_month + 1):
+        x = x_left + (day - 1) * slot_w + (slot_w - bar_w) / 2.0
+        day_str = f"{day:02d}"
+
+        if day == today_day:
+            d.add(Rect(x - 0.8, y_num - 2.2, bar_w + 1.6, 9.6, fillColor=colors.HexColor("#EFF6FF"), strokeColor=colors.HexColor("#93C5FD"), strokeWidth=0.5, rx=2, ry=2))
+            d.add(String(x + bar_w / 2.0, y_num, day_str, fontName="Helvetica-Bold", fontSize=5.6, fillColor=colors.HexColor("#2563EB"), textAnchor="middle"))
+        else:
+            r_chk = bd_map.get(day)
+            has_d = bool(r_chk and float(r_chk.get("observation_min") or 0) > 0)
+            d.add(String(x + bar_w / 2.0, y_num, day_str, fontName="Helvetica-Bold" if has_d else "Helvetica", fontSize=5.6, fillColor=colors.HexColor("#475569") if has_d else colors.HexColor("#94A3B8"), textAnchor="middle"))
+
+        r = bd_map.get(day)
+        obs = float(r.get("observation_min") or 0.0) if r else 0.0
+        if not r or obs <= 0.0 or day < start_day or day > end_day:
+            d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=colors.HexColor("#F1F5F9"), strokeColor=colors.HexColor("#E2E8F0"), strokeWidth=0.4, rx=2, ry=2))
+            continue
+
+        if metric_key == "cpu_dvr":
+            up_m = float(r.get("cpu_dvr_uptime_min", r.get("uptime_min", obs)))
+            down_m = float(r.get("cpu_dvr_downtime_min", r.get("downtime_min", 0.0)))
+        else:
+            up_m = float(r.get("rec_uptime_min", r.get("uptime_min", obs)))
+            down_m = float(r.get("rec_downtime_min", r.get("downtime_min", 0.0)))
+
+        total_m = max(obs, up_m + down_m, 1.0)
+        if down_m <= 0.0:
+            stroke_c = colors.HexColor("#2563EB") if day == today_day else None
+            stroke_w = 0.9 if day == today_day else 0.0
+            d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=colors.HexColor("#10B981"), strokeColor=stroke_c, strokeWidth=stroke_w, rx=2, ry=2))
+        elif up_m <= 0.0:
+            d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=colors.HexColor("#EF4444"), strokeColor=None, rx=2, ry=2))
+        else:
+            red_h = max(4.0, min(bar_h - 4.0, (down_m / total_m) * bar_h))
+            green_h = bar_h - red_h
+            d.add(Rect(x, bar_bottom, bar_w, green_h, fillColor=colors.HexColor("#10B981"), strokeColor=None, rx=1.5, ry=1.5))
+            d.add(Rect(x, bar_bottom + green_h, bar_w, red_h, fillColor=colors.HexColor("#EF4444"), strokeColor=None, rx=1.5, ry=1.5))
+            if day == today_day:
+                d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=None, strokeColor=colors.HexColor("#2563EB"), strokeWidth=0.9, rx=2, ry=2))
+
+    return [d, Spacer(1, 8)]
+
+
+def _build_dvr_daily_table(
+    styles,
+    daily_breakdown: List[Dict[str, Any]],
+    metric_key: str,
+    title: str,
+    total_up_str: str,
+    total_down_str: str,
+    total_sla_str: str,
+    content_w: float,
+):
+    """Pixel-aligned Daily Breakdown table for CPU – DVR or CCTV Recording."""
+    flowables = []
+    flowables.append(Paragraph(f"<b>{title}</b> &nbsp;<font color='#64748B' size=7.2>(Target SLA: ≥ 98.0%)</font>", styles["SectionHeader"]))
+
+    active_days = [r for r in daily_breakdown if float(r.get("observation_min") or 0.0) > 0.0]
+    if not active_days:
+        flowables.append(Paragraph("<i>No daily telemetry recorded for this period.</i>", styles["BodySmallMuted"]))
+        flowables.append(Spacer(1, 6))
+        return flowables
+
+    up_lbl = "Uptime" if metric_key == "cpu_dvr" else "Record"
+    dn_lbl = "Downtime" if metric_key == "cpu_dvr" else "Not Record"
+    headers = ["Date", up_lbl, dn_lbl, "SLA", "Status"]
+    rows = [[Paragraph(f"<b>{h}</b>", styles["TableHead"]) for h in headers]]
+
+    for r in active_days:
+        if metric_key == "cpu_dvr":
+            up_m = float(r.get("cpu_dvr_uptime_min", r.get("uptime_min", 0.0)))
+            down_m = float(r.get("cpu_dvr_downtime_min", r.get("downtime_min", 0.0)))
+            sr = float(r.get("cpu_dvr_success_rate", r.get("success_rate", 100.0)))
+        else:
+            up_m = float(r.get("rec_uptime_min", r.get("uptime_min", 0.0)))
+            down_m = float(r.get("rec_downtime_min", r.get("downtime_min", 0.0)))
+            sr = float(r.get("rec_success_rate", r.get("success_rate", 100.0)))
+
+        is_ok = sr >= 98.0
+        st_lbl = "Achieved" if is_ok else "Not Achieved"
+        st_col = "#059669" if is_ok else "#DC2626"
+
+        rows.append([
+            Paragraph(f"<b>{r.get('date', '-')}</b> <font color='#64748B'>{r.get('day_name', '')}</font>", styles["TableCell"]),
+            Paragraph(f"<font color='#059669'><b>{_fmt_mins_hm(up_m)}</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{'#DC2626' if down_m > 0 else '#94A3B8'}'>{'<b>' if down_m > 0 else ''}{_fmt_mins_hm(down_m)}{'</b>' if down_m > 0 else ''}</font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{_sla_hex_color(sr)}'><b>{sr:.1f}%</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{st_col}'><b>{st_lbl}</b></font>", styles["TableCellCenter"]),
+        ])
+
+    try:
+        tot_num = float(str(total_sla_str).replace("%", "").strip())
+    except Exception:
+        tot_num = 100.0
+    tot_ok = tot_num >= 98.0
+    tot_col = "#059669" if tot_ok else "#DC2626"
+    tot_lbl = "Achieved" if tot_ok else "Not Achieved"
+
+    rows.append([
+        Paragraph(f"<b>Total ({len(active_days)} days)</b>", styles["TableCellBold"]),
+        Paragraph(f"<font color='#059669'><b>{total_up_str}</b></font>", styles["TableCellCenter"]),
+        Paragraph(f"<font color='{'#DC2626' if total_down_str not in ('0m', '-') else '#64748B'}'><b>{total_down_str}</b></font>", styles["TableCellCenter"]),
+        Paragraph(f"<font color='{_sla_hex_color(tot_num)}'><b>{total_sla_str}</b></font>", styles["TableCellCenter"]),
+        Paragraph(f"<font color='{tot_col}'><b>{tot_lbl}</b></font>", styles["TableCellCenter"]),
+    ])
+
+    w0 = 143.28
+    w_rest = (content_w - w0) / 4.0
+    table = Table(rows, colWidths=[w0, w_rest, w_rest, w_rest, w_rest], repeatRows=1, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), BG_HEADER),
+        ("GRID", (0, 0), (-1, -1), 0.45, BORDER_COLOR),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, BG_LIGHT]),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F1F5F9")),
+        ("LINEABOVE", (0, -1), (-1, -1), 1.0, BG_HEADER),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    flowables.append(table)
+    flowables.append(Spacer(1, 8))
+    return flowables
+
+
+def _build_dvr_incident_table(styles, events: List[Dict[str, Any]], title: str, content_w: float, cascade_down_str: Optional[str] = None):
+    """Pixel-aligned compact 1-line-per-incident table for DVR/NVR incidents."""
+    flowables = []
+    ev_count = len(events)
+    flowables.append(Paragraph(f"<b>{title}</b> &nbsp;<font color='#64748B' size=7.2>({ev_count} {'incident' if ev_count == 1 else 'incidents'})</font>", styles["SectionHeader"]))
+
+    if not events:
+        if cascade_down_str and cascade_down_str not in ("0m", "0h", "-"):
+            empty_tbl = Table(
+                [[Paragraph(f"<font color='#B45309'><b>Cascaded from CPU – DVR</b></font> &nbsp;—&nbsp; <font color='#475569'>No standalone recording alerts. Recording downtime ({cascade_down_str}) occurred while CPU – DVR was disconnected.</font>", styles["TableCell"])]],
+                colWidths=[content_w],
+                hAlign="LEFT",
+            )
+            empty_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFFBEB")),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#FDE68A")),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+            ]))
+        else:
+            empty_tbl = Table(
+                [[Paragraph("<font color='#059669'><b>All Clear</b></font> &nbsp;—&nbsp; <font color='#475569'>No incidents recorded during this reporting period.</font>", styles["TableCell"])]],
+                colWidths=[content_w],
+                hAlign="LEFT",
+            )
+            empty_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#ECFDF5")),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#A7F3D0")),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+            ]))
+        flowables.append(empty_tbl)
+        return flowables
+
+    headers = ["No.", "Date", "Time (WIB)", "Incident", "Duration", "Status"]
+    rows = [[Paragraph(f"<b>{h}</b>", styles["TableHead"]) for h in headers]]
+
+    max_rows = 80
+    for idx, ev in enumerate(events[:max_rows], start=1):
+        is_active = str(ev.get("status") or "").lower() == "active" or str(ev.get("end_time") or "").lower().startswith("now") or str(ev.get("end_time") or "").lower() == "ongoing"
+        st_color = "#DC2626" if is_active else "#059669"
+        st_text = "Active" if is_active else "Resolved"
+
+        inc_title = _clean_dvr_incident_label(ev)
+        d_lbl, t_lbl = _split_incident_datetime(ev.get("start_time", "-"), ev.get("end_time", "-"))
+        dur_str = str(ev.get("duration") or "-").replace("menit", "m").replace("jam", "h")
+
+        rows.append([
+            Paragraph(str(idx), styles["TableCellCenter"]),
+            Paragraph(d_lbl, styles["TableCellCenter"]),
+            Paragraph(t_lbl, styles["TableCellCenter"]),
+            Paragraph(f"<b>{inc_title}</b>", styles["TableCell"]),
+            Paragraph(f"<font color='#B45309'><b>{dur_str}</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{st_color}'><b>{st_text}</b></font>", styles["TableCellCenter"]),
+        ])
+
+    fixed_w = 28 + 70 + 82 + 60 + 62
+    inc_w = content_w - fixed_w
+    table = Table(rows, colWidths=[28, 70, 82, inc_w, 60, 62], repeatRows=1, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), BG_HEADER),
+        ("GRID", (0, 0), (-1, -1), 0.45, BORDER_COLOR),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, BG_LIGHT]),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.2),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    flowables.append(table)
+
+    if ev_count > max_rows:
+        flowables.append(Spacer(1, 4))
+        flowables.append(Paragraph(f"<i>Showing latest {max_rows} of {ev_count} recorded incidents.</i>", styles["BodySmallMuted"]))
+
+    return flowables
+
+
+def _build_dvr_daily_recording_status_pdf(
+    styles,
+    daily_breakdown: List[Dict[str, Any]],
+    cameras: List[Dict[str, Any]],
+    period_str: str,
+    content_w: float,
+):
+    """Pixel-aligned Daily Recording Status Record (Date -> Camera Channels) matching DVRReportDetailCard.tsx."""
+    active_days = [r for r in daily_breakdown if float(r.get("observation_min") or 0.0) > 0.0]
+    if not active_days:
+        return []
+
+    _, _, _, month_str = _parse_period_days(period_str)
+    now = datetime.now(WIB)
+    today_day = now.day if now.strftime("%b %Y") == month_str else -1
+
+    base_cams = cameras or []
+    flowables = []
+    flowables.append(Paragraph(
+        f"<b>Daily Recording Status Record</b> &nbsp;<font color='#64748B' size=7.2>({len(active_days)} days · {len(base_cams)} channels)</font>",
+        styles["SectionHeader"],
+    ))
+
+    headers = ["Date / Camera Channel", "Status", "Record", "Not Record", "SLA"]
+    rows = [[Paragraph(f"<b>{h}</b>", styles["TableHead"]) for h in headers]]
+    group_row_indices = []
+
+    for r in active_days:
+        is_today = (int(r.get("day") or -1) == today_day)
+        day_obs = float(r.get("observation_min") or 0.0)
+        rec_up = float(r.get("rec_uptime_min", r.get("uptime_min", day_obs)))
+        rec_dn = float(r.get("rec_downtime_min", r.get("downtime_min", 0.0)))
+        rec_sr = float(r.get("rec_success_rate", r.get("success_rate", 100.0)))
+        is_fully_down = (rec_up <= 0.0 and day_obs > 0.0)
+
+        live_stopped = sum(
+            1 for c in base_cams
+            if is_today and (not c.get("is_online") or str(c.get("recording_status") or "").upper() != "RECORD")
+        )
+        if is_fully_down:
+            day_badge = "<font color='#DC2626'><b>Not Recording (All Day)</b></font>"
+        elif rec_dn > 0.0:
+            dn_lbl = _fmt_mins_hm(rec_dn)
+            if live_stopped > 0:
+                day_badge = f"<font color='#DC2626'><b>Interrupted · {dn_lbl} Not Record (Stopped)</b></font>"
+            else:
+                col = "#DC2626" if rec_sr < 98.0 else "#D97706"
+                day_badge = f"<font color='{col}'><b>Interrupted · {dn_lbl} Not Record</b></font>"
+        elif live_stopped > 0:
+            day_badge = f"<font color='#D97706'><b>{len(base_cams) - live_stopped} / {len(base_cams)} Recording (Live Issue)</b></font>"
+        else:
+            day_badge = f"<font color='#059669'><b>All {len(base_cams)} Cams Recording</b></font>"
+
+        group_row_indices.append(len(rows))
+        rows.append([
+            Paragraph(f"<b>{r.get('date', '-')}</b> <font color='#64748B'>{r.get('day_name', '')}</font>", styles["TableCellBold"]),
+            Paragraph(day_badge, styles["TableCellCenter"]),
+            Paragraph(f"<font color='#059669'><b>{_fmt_mins_hm(rec_up)}</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{'#DC2626' if rec_dn > 0 else '#94A3B8'}'><b>{_fmt_mins_hm(rec_dn)}</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{_sla_hex_color(rec_sr)}'><b>{rec_sr:.1f}%</b></font>", styles["TableCellCenter"]),
+        ])
+
+        for idx, c in enumerate(base_cams, start=1):
+            ch = f"CH {c.get('channel') or c.get('id') or idx}"
+            c_name = str(c.get("name") or f"Camera 0{idx}")
+            res = str(c.get("resolution") or "-")
+            is_on = bool(c.get("is_online"))
+            is_rec = str(c.get("recording_status") or "").upper() == "RECORD"
+
+            if is_fully_down:
+                st_txt, st_col = ("NO VIDEO" if (is_today and not is_on) else "NOT RECORD"), "#DC2626"
+                c_up, c_dn, c_sr = 0.0, day_obs, 0.0
+            elif rec_dn <= 0.0:
+                c_up, c_dn, c_sr = day_obs, 0.0, 100.0
+                if is_today and not is_on:
+                    st_txt, st_col = "NO VIDEO", "#DC2626"
+                elif is_today and not is_rec:
+                    st_txt, st_col = "STOPPED (LIVE)", "#DC2626"
+                else:
+                    st_txt, st_col = "RECORD", "#059669"
+            else:
+                day_cpu_dn = float(r.get("cpu_dvr_downtime_min") or 0.0)
+                cam_stall_m = c.get("active_stall_minutes")
+                if is_today and isinstance(cam_stall_m, (int, float)) and cam_stall_m > 0 and day_obs > 0:
+                    c_dn = min(day_obs, max(day_cpu_dn, float(cam_stall_m)))
+                    c_up = max(0.0, day_obs - c_dn)
+                    c_sr = round((c_up / day_obs) * 100.0, 1)
+                else:
+                    c_up, c_dn, c_sr = rec_up, rec_dn, rec_sr
+                if is_today and not is_on:
+                    st_txt, st_col = "NO VIDEO", "#DC2626"
+                elif is_today and not is_rec:
+                    st_txt, st_col = "STOPPED (LIVE)", "#DC2626"
+                else:
+                    st_txt, st_col = "PARTIAL", "#D97706"
+
+            res_part = f" <font color='#94A3B8' size=6.5>({res})</font>" if res != "-" else ""
+            rows.append([
+                Paragraph(f"&nbsp;&nbsp;&nbsp;<font color='#64748B'><b>{ch}</b></font> {c_name}{res_part}", styles["TableCell"]),
+                Paragraph(f"<font color='{st_col}'><b>{st_txt}</b></font>", styles["TableCellCenter"]),
+                Paragraph(f"<font color='#059669'>{_fmt_mins_hm(c_up)}</font>", styles["TableCellCenter"]),
+                Paragraph(f"<font color='{'#DC2626' if c_dn > 0 else '#94A3B8'}'>{_fmt_mins_hm(c_dn)}</font>", styles["TableCellCenter"]),
+                Paragraph(f"<font color='{_sla_hex_color(c_sr)}'>{c_sr:.1f}%</font>", styles["TableCellCenter"]),
+            ])
+
+    fixed_w = 148 + 64 + 64 + 54
+    col0_w = content_w - fixed_w
+    tbl = Table(rows, colWidths=[col0_w, 148, 64, 64, 54], repeatRows=1, hAlign="LEFT")
+    t_style = [
+        ("BACKGROUND", (0, 0), (-1, 0), BG_HEADER),
+        ("GRID", (0, 0), (-1, -1), 0.45, BORDER_COLOR),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]
+    for g_i in group_row_indices:
+        t_style.append(("BACKGROUND", (0, g_i), (-1, g_i), BG_LIGHT))
+    tbl.setStyle(TableStyle(t_style))
+    flowables.append(tbl)
+    flowables.append(Spacer(1, 8))
+    return flowables
+
 
 def build_dvr_detail_pdf(
     detail: Dict[str, Any],
@@ -654,15 +1046,13 @@ def build_dvr_detail_pdf(
     date_range: Optional[str] = None,
 ) -> io.BytesIO:
     """
-    Builds the complete DVR & Camera Recording diagnostic report matching the UI layout:
-    1. Device Profile (Type, Model, Camera count, HDD Capacity, Location)
-    2. 10 Executive Scorecards (Period, Uptime, Offline, Success Rate, Incidents, Rec Uptime, Not Rec, Rec Error, Storage, Camera)
-    3. Daily Status Timeline (Gateway & DVR tracks)
-    4. Incident & Disturbance History Table
-    5. Daily SLA Breakdown Table (CPU – DVR)
-    6. Daily Recording Status Record Table
+    Pixel-Aligned Executive DVR & Recording Performance Report matching DVRReportDetailCard.tsx:
+    - Exact shared CONTENT_W (A4 - 72pt) & hAlign='LEFT' across EVERY element
+    - Page 1: Header + Unified Device Profile Card + 4 Executive KPI Cards + Section 1 (CPU – DVR)
+    - Page 2+: Clean PageBreak -> Section 2 (Recording & Cameras) with Chart, Camera Channels, Daily Breakdown & Incident History
     """
     loc_name = detail.get("location") or gateway_id
+    content_w = float(A4[0] - 72.0)
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -671,100 +1061,270 @@ def build_dvr_detail_pdf(
         rightMargin=36,
         topMargin=36,
         bottomMargin=36,
-        title=loc_name,
+        title=f"DVR & Recording Report - {loc_name}",
         author="ProtectQube AIOps",
-        subject=f"DVR Telemetry Diagnostic Report - {loc_name}",
+        subject=f"DVR & Recording Performance Report - {loc_name}",
     )
     styles = _get_base_styles()
     story = []
 
-    period_str = detail.get("period") or (date_range if date_range else "08 Nov 2026 - 09 Nov 2026")
-    period_hours = detail.get("period_hours", "(20.6 hrs)")
+    bd = detail.get("daily_breakdown", []) or []
+    active_days = [r for r in bd if float(r.get("observation_min") or 0.0) > 0.0]
+    full_period_str = detail.get("period") or date_range or "-"
+    effective_period = (
+        f"{active_days[0]['date']} – {active_days[-1]['date']}"
+        if len(active_days) >= 2
+        else (active_days[0]["date"] if len(active_days) == 1 else full_period_str)
+    )
+    period_hours = str(detail.get("period_hours") or "").strip().strip("()")
+    exported_str = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
 
-    # 1. Header flowable
-    story.extend(_build_header_flowable(
-        title="DVR Surveillance & Recording Performance Report",
-        subtitle=f"Location: {loc_name}  |  Gateway ID: {gateway_id}  |  Period: {period_str}",
+    # 1. Single Crisp Document Header
+    hdr_tbl = Table(
+        [[
+            Paragraph(
+                "<font size=7.5 color='#2563EB'><b>PROTECTQUBE AIOPS</b></font><br/>"
+                "<font size=15 color='#0F172A'><b>DVR &amp; Recording Report</b></font>",
+                ParagraphStyle("DvrHdrL", fontName="Helvetica", leading=16),
+            ),
+            Paragraph(
+                f"<font size=7.2 color='#64748B'>REPORTING PERIOD</font><br/>"
+                f"<font size=8.5 color='#0F172A'><b>{effective_period}</b>"
+                f"{f'  ({period_hours})' if period_hours else ''}</font><br/>"
+                f"<font size=7 color='#94A3B8'>Generated {exported_str}</font>",
+                ParagraphStyle("DvrHdrR", fontName="Helvetica", leading=10.5, alignment=2),
+            ),
+        ]],
+        colWidths=[content_w - 230.0, 230.0],
+        hAlign="LEFT",
+    )
+    hdr_tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(hdr_tbl)
+    story.append(HRFlowable(width=content_w, thickness=1.4, color=BG_HEADER, spaceBefore=2, spaceAfter=9, hAlign="LEFT"))
+
+    # 2. Unified Single-Table Device Profile Card
+    raw_type = str(detail.get("type") or "-")
+    type_clean = "SmartBox Black" if "hitam" in raw_type.lower() else ("SmartBox White" if "putih" in raw_type.lower() else raw_type)
+    status_str = str(detail.get("status") or "Online")
+    is_online = status_str.lower() in ("online", "normal", "connected", "running")
+    st_hex = "#059669" if is_online else "#DC2626"
+
+    cpu_dvr_st = str(detail.get("cpu_dvr_status") or "Connected")
+    cpu_dvr_dot = "#059669" if cpu_dvr_st.lower() == "connected" else "#DC2626"
+
+    cam_tot = int(detail.get("kamera_total") or 0)
+    cam_on = int(detail.get("kamera_online") or 0)
+    cam_loss = max(0, cam_tot - cam_on)
+
+    hdd_cap = str(detail.get("storage_capacity") or "-")
+    hdd_pct = detail.get("storage_used_pct")
+    hdd_label = f"{hdd_cap} ({hdd_pct}%)" if (hdd_cap != "-" and hdd_pct is not None) else hdd_cap
+
+    def _meta(lbl: str, val: str, dot: Optional[str] = None) -> Paragraph:
+        v_str = f"<font color='{dot}'>● </font><b>{val}</b>" if dot else f"<b>{val}</b>"
+        return Paragraph(f"<font size=6.2 color='#64748B'>{lbl.upper()}</font><br/><font size=8 color='#0F172A'>{v_str}</font>", styles["TableCell"])
+
+    meta_items = [
+        _meta("Client", str(detail.get("customer") or "-")),
+        _meta("DVR / NVR", str(detail.get("dvr_model") or "-")),
+        _meta("CPU – DVR", cpu_dvr_st, dot=cpu_dvr_dot),
+        _meta("Channels", f"{cam_on} / {cam_tot} Online"),
+        _meta("HDD Storage", hdd_label),
+    ]
+    meta_widths = [86.0, 125.28, 100.0, 96.0, 116.0]
+
+    profile_tbl = Table(
+        [
+            [
+                Paragraph(
+                    f"<b><font size=11 color='#0F172A'>{loc_name}</font></b><br/>"
+                    f"<font size=7.8 color='#64748B'>{gateway_id}  ·  {type_clean}</font>",
+                    ParagraphStyle("DvrIdTitle", fontName="Helvetica", leading=13),
+                ),
+                "", "", "",
+                Paragraph(f"<font size=8 color='{st_hex}'><b>● {status_str.upper()}</b></font>", styles["TableCellRight"]),
+            ],
+            meta_items,
+        ],
+        colWidths=meta_widths,
+        hAlign="LEFT",
+    )
+    profile_tbl.setStyle(TableStyle([
+        ("SPAN", (0, 0), (3, 0)),
+        ("BACKGROUND", (0, 0), (-1, 0), BG_LIGHT),
+        ("BACKGROUND", (0, 1), (-1, 1), colors.white),
+        ("BOX", (0, 0), (-1, -1), 0.6, BORDER_COLOR),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.5, BORDER_COLOR),
+        ("LINEBEFORE", (1, 1), (-1, 1), 0.4, colors.HexColor("#F1F5F9")),
+        ("TOPPADDING", (0, 0), (-1, 0), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ("TOPPADDING", (0, 1), (-1, 1), 5),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+        ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
+        ("VALIGN", (0, 1), (-1, 1), "TOP"),
+    ]))
+    story.append(profile_tbl)
+    story.append(Spacer(1, 8))
+
+    # 3. 4 Equal Executive KPI Cards
+    cpu_up = str(detail.get("cpu_dvr_uptime") or "-")
+    cpu_off = str(detail.get("cpu_dvr_offline") or "0m")
+    cpu_pct = str(detail.get("cpu_dvr_uptime_pct") or detail.get("success_rate") or "-")
+    rec_up = str(detail.get("rec_uptime") or "-")
+    rec_off = str(detail.get("rec_tidak_merekam") or "0m")
+    rec_pct = str(detail.get("rec_uptime_pct") or "-")
+
+    try:
+        cpu_pct_num = float(cpu_pct.replace("%", "").strip())
+    except Exception:
+        cpu_pct_num = None
+    try:
+        rec_pct_num = float(rec_pct.replace("%", "").strip())
+    except Exception:
+        rec_pct_num = None
+
+    all_events = detail.get("trouble_events", []) or []
+    cpu_events = [ev for ev in all_events if str(ev.get("metric") or "").lower() == "cpu_dvr" or "cpu" in str(ev.get("category") or "").lower()]
+    standalone_rec = [ev for ev in all_events if ev not in cpu_events]
+    seen_rec_starts = {str(e.get("start_time") or "")[:16] for e in standalone_rec}
+    rec_events = list(standalone_rec)
+    for cev in cpu_events:
+        k_st = str(cev.get("start_time") or "")[:16]
+        if k_st not in seen_rec_starts:
+            rec_events.append(cev)
+            seen_rec_starts.add(k_st)
+    rec_events.sort(key=lambda e: (0 if str(e.get("status") or "").lower() == "active" else 1, str(e.get("start_time") or "")), reverse=False)
+    # Sort active first, then newest start_time descending
+    rec_events.sort(key=lambda e: str(e.get("start_time") or ""), reverse=True)
+    rec_events.sort(key=lambda e: 0 if str(e.get("status") or "").lower() == "active" else 1)
+
+    gap = 7.0
+    card_w = (content_w - 3.0 * gap) / 4.0
+
+    def _kpi_box(label: str, big_val: str, big_color: str, line1: str, line2: str) -> Table:
+        body = (
+            f"<font size=6.4 color='#64748B'><b>{label.upper()}</b></font><br/>"
+            f"<font size=14 color='{big_color}'><b>{big_val}</b></font><br/>"
+            f"<font size=7 color='#334155'>{line1}</font><br/>"
+            f"<font size=6.8 color='#64748B'>{line2}</font>"
+        )
+        t = Table([[Paragraph(body, ParagraphStyle("DvrKpiB", fontName="Helvetica", leading=12.5))]], colWidths=[card_w])
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+            ("BOX", (0, 0), (-1, -1), 0.6, BORDER_COLOR),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ]))
+        return t
+
+    kpi_strip = Table(
+        [[
+            _kpi_box("CPU – DVR SLA", cpu_pct, _sla_hex_color(cpu_pct_num), f"Uptime {cpu_up}", f"Downtime {cpu_off}"),
+            "",
+            _kpi_box("CCTV Recording SLA", rec_pct, _sla_hex_color(rec_pct_num), f"Record {rec_up}", f"Not Record {rec_off}"),
+            "",
+            _kpi_box("Camera Channels", f"{cam_on} / {cam_tot}", "#059669" if cam_loss == 0 else "#DC2626", "All Online" if cam_loss == 0 else f"{cam_loss} Channel Loss", "Live Channel Status"),
+            "",
+            _kpi_box("Storage HDD", hdd_cap, "#0F172A", f"{hdd_pct}% used" if hdd_pct is not None else "No HDD telemetry", f"{len(all_events)} total incidents"),
+        ]],
+        colWidths=[card_w, gap, card_w, gap, card_w, gap, card_w],
+        hAlign="LEFT",
+    )
+    kpi_strip.setStyle(TableStyle([
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story.append(kpi_strip)
+    story.append(Spacer(1, 10))
+
+    # ─── SECTION 1: CPU – DVR (Page 1) ────────────────────────────────────────
+    story.append(_build_cellular_section_banner(
+        title="1. CPU – DVR",
+        subtitle="Device to NVR LAN Communication",
+        badge_text=f"SLA {cpu_pct}  ·  {len(cpu_events)} {'Incident' if len(cpu_events) == 1 else 'Incidents'}",
+        accent_hex="#2563EB",
+        content_w=content_w,
+    ))
+    story.append(Spacer(1, 6))
+    story.extend(_build_dvr_bar_chart(
+        period_str=full_period_str,
+        daily_breakdown=bd,
+        metric_key="cpu_dvr",
+        title="Daily Uptime & Downtime: CPU – DVR",
+        content_w=content_w,
+    ))
+    story.extend(_build_dvr_daily_table(
         styles=styles,
+        daily_breakdown=bd,
+        metric_key="cpu_dvr",
+        title="Daily Breakdown: CPU – DVR",
+        total_up_str=cpu_up,
+        total_down_str=cpu_off,
+        total_sla_str=cpu_pct,
+        content_w=content_w,
+    ))
+    story.extend(_build_dvr_incident_table(
+        styles=styles,
+        events=cpu_events,
+        title="Incident History: CPU – DVR",
+        content_w=content_w,
     ))
 
-    # 2. Profile Section
-    left_meta = [
-        ("Type", str(detail.get("type", "SmartBox Hitam"))),
-        ("DVR/NVR", str(detail.get("dvr_model", "DS-7204HUHI-K2"))),
-        ("Camera Count", f"{detail.get('kamera_total', detail.get('kamera_channels', 4))} Channel"),
-    ]
-    right_meta = [
-        ("HDD Capacity", str(detail.get("storage_capacity", "3.64 TB"))),
-        ("Location", loc_name),
-        ("Status", str(detail.get("status", "Normal"))),
-    ]
-    story.append(_build_profile_section(styles, loc_name, gateway_id, left_meta, right_meta, status_str=detail.get("status", "Normal")))
+    # ─── CLEAN PAGE BREAK BEFORE SECTION 2 ────────────────────────────────────
+    story.append(PageBreak())
+
+    # ─── SECTION 2: RECORDING & CAMERAS ───────────────────────────────────────
+    story.append(_build_cellular_section_banner(
+        title="2. Recording & Cameras",
+        subtitle="Video Storage Write & Camera Channel Status",
+        badge_text=f"SLA {rec_pct}  ·  {len(rec_events)} {'Incident' if len(rec_events) == 1 else 'Incidents'}",
+        accent_hex="#D97706",
+        content_w=content_w,
+    ))
     story.append(Spacer(1, 6))
-
-    # 3. 10 Executive Scorecard Tiles
-    cpu_up = detail.get("cpu_dvr_uptime", "20h 34m")
-    cpu_up_pct = detail.get("cpu_dvr_uptime_pct", "100.0%")
-    cpu_off = detail.get("cpu_dvr_offline", "0m")
-    cpu_off_pct = detail.get("cpu_dvr_offline_pct", "0.0%")
-    sr = detail.get("success_rate", "100.0%")
-    bd = detail.get("daily_breakdown", [])
-    days_cnt = len(bd) if bd else 2
-    sr_checks = detail.get("success_rate_checks", f"({days_cnt} / {days_cnt} days)")
-
-    rec_up = detail.get("rec_uptime", "20h 32m")
-    rec_up_pct = detail.get("rec_uptime_pct", "99.8%")
-    rec_off = detail.get("rec_tidak_merekam", "2m")
-    rec_off_pct = detail.get("rec_tidak_merekam_pct", "0.2%")
-    rec_err = detail.get("rec_error", "0m")
-    rec_err_pct = detail.get("rec_error_pct", "0.0%")
-
-    hdd_cap = detail.get("storage_capacity", "3.64 TB")
-    hdd_pct = detail.get("storage_used_pct", 100)
-
-    cam_tot = detail.get("kamera_total", 4)
-    cam_on = detail.get("kamera_online", 2)
-    cam_no = detail.get("kamera_no_video", 2)
-    cam_off = detail.get("kamera_offline", 0)
-
-    events = detail.get("trouble_events", [])
-    ev_count = len(events)
-
-    cards = [
-        {"title": "Period", "val": period_str, "sub": period_hours, "color": "#0F172A"},
-        {"title": "CPU – DVR Uptime", "val": cpu_up, "sub": cpu_up_pct, "color": "#00A862"},
-        {"title": "CPU – DVR Offline", "val": cpu_off, "sub": cpu_off_pct, "color": "#E2445C" if cpu_off != "0m" else "#0F172A"},
-        {"title": "Success Rate", "val": sr, "sub": sr_checks, "color": "#00A862"},
-        {"title": "Total Incidents", "val": f"{ev_count} events", "sub": "Recorded", "color": "#F59E0B" if ev_count > 0 else "#00A862"},
-        {"title": "Recording Uptime", "val": rec_up, "sub": rec_up_pct, "color": "#00A862"},
-        {"title": "Not Recording", "val": rec_off, "sub": rec_off_pct, "color": "#F59E0B" if rec_off != "0m" else "#0F172A"},
-        {"title": "Recording Error", "val": rec_err, "sub": rec_err_pct, "color": "#0F172A"},
-        {"title": "Storage HDD", "val": hdd_cap, "sub": f"{hdd_pct}% used", "color": "#00A862"},
-        {"title": "Camera", "val": f"{cam_tot} Total", "sub": f"On {cam_on} | No Vid {cam_no} | Off {cam_off}", "color": "#0073EA"},
-    ]
-    story.append(_build_kpi_cards(styles, cards))
-    story.append(Spacer(1, 6))
-
-    # 4. Daily Status Timeline (Gateway & DVR tracks)
-    tracks = [
-        {"name": "Gateway", "key": "gateway"},
-        {"name": "DVR", "key": "dvr"},
-    ]
-    story.extend(_build_timeline_section(styles, period_str, bd, tracks))
-
-    # 5. Incident & Disturbance History Table
-    story.extend(_build_incident_table(styles, events, title="Incident & Disturbance History"))
-
-    # 6. Daily SLA Breakdown (CPU – DVR)
-    story.extend(_build_daily_sla_table(styles, bd, metric_type="dvr"))
-
-    # 7. Daily Recording Status Record
-    story.extend(_build_daily_recording_table(
-        styles,
-        bd,
-        camera_list=detail.get("camera_list", []),
-        total_cam=cam_tot,
-        online_cam=cam_on,
+    story.extend(_build_dvr_bar_chart(
+        period_str=full_period_str,
+        daily_breakdown=bd,
+        metric_key="recording",
+        title="Daily Uptime & Downtime: CCTV Recording",
+        content_w=content_w,
+    ))
+    story.extend(_build_dvr_daily_recording_status_pdf(
+        styles=styles,
+        daily_breakdown=bd,
+        cameras=detail.get("camera_list", []) or [],
+        period_str=full_period_str,
+        content_w=content_w,
+    ))
+    story.extend(_build_dvr_daily_table(
+        styles=styles,
+        daily_breakdown=bd,
+        metric_key="recording",
+        title="Daily Breakdown: CCTV Recording",
+        total_up_str=rec_up,
+        total_down_str=rec_off,
+        total_sla_str=rec_pct,
+        content_w=content_w,
+    ))
+    story.extend(_build_dvr_incident_table(
+        styles=styles,
+        events=rec_events,
+        title="Incident History: Recording & Cameras",
+        content_w=content_w,
+        cascade_down_str=rec_off,
     ))
 
     doc.build(story, canvasmaker=NumberedCanvas)
@@ -772,7 +1332,353 @@ def build_dvr_detail_pdf(
     return buffer
 
 
-# ─── 2. Cellular Detail PDF Builder ──────────────────────────────────────────
+# ─── 2. Cellular Detail PDF Builder (Clean Executive Single-Flow Layout) ──────
+
+def _fmt_mins_hm(mins: float) -> str:
+    """Formats minutes into clean human-readable 'Xh Ym' / 'Xh' / 'Ym' without 60m overflow."""
+    total_m = int(round(max(0.0, float(mins or 0.0))))
+    if total_m <= 0:
+        return "0m"
+    h, m = divmod(total_m, 60)
+    if h > 0 and m > 0:
+        return f"{h}h {m}m"
+    if h > 0:
+        return f"{h}h"
+    return f"{m}m"
+
+
+def _signal_quality_label(rsrp_str: str) -> str:
+    """Returns signal quality label from RSRP string like '-65 dBm'."""
+    m = re.search(r"-?\d+", str(rsrp_str or ""))
+    if not m:
+        return ""
+    val = int(m.group(0))
+    if val >= -75:
+        return "Excellent"
+    if val >= -85:
+        return "Good"
+    if val >= -95:
+        return "Fair"
+    return "Poor"
+
+
+def _sla_hex_color(pct_val: Optional[float]) -> str:
+    if pct_val is None:
+        return "#64748B"
+    if pct_val >= 98.0:
+        return "#059669"
+    if pct_val >= 85.0:
+        return "#D97706"
+    return "#DC2626"
+
+
+def _clean_cellular_incident_label(ev: Dict[str, Any]) -> Tuple[str, str]:
+    """Returns (Subsystem, Clean Incident Title) without redundant filler prose."""
+    raw = str(ev.get("title") or ev.get("description") or ev.get("cause") or "").strip()
+    low = raw.lower()
+    metric = str(ev.get("metric") or "").lower()
+    is_cpu = (metric == "cpu_modem" or str(ev.get("category") or "") == "CPU - Modem" or "usb" in low or "ttyusb" in low)
+
+    if is_cpu:
+        return ("CPU – Modem", "Modem USB Disconnected")
+    if "no sim" in low or "sim not detected" in low or "kartu sim" in low:
+        return ("Cellular Network", "SIM Card Not Detected")
+    if "no internet" in low or "csq 99" in low or "cellular" in low or "seluler" in low or "ppp" in low or "data" in low:
+        return ("Cellular Network", "No Internet Data")
+
+    clean = re.sub(r"\s+for\s+\d+h\s+\d+m|\s+for\s+\d+m|\s+selama\s+\d+\s*(?:jam|menit)(?:\s+\d+\s*menit)?", "", raw, flags=re.IGNORECASE).strip()
+    return ("Cellular Network", clean or "Cellular Disturbance")
+
+
+def _split_incident_datetime(start_time: str, end_time: str) -> Tuple[str, str]:
+    """Splits start/end timestamps into compact ('07 Dec 2026', '16:21 – 16:24')."""
+    st = str(start_time or "-").strip()
+    en = str(end_time or "-").strip()
+    try:
+        st_dt = datetime.strptime(st[:19], "%Y-%m-%d %H:%M:%S")
+        date_lbl = st_dt.strftime("%d %b %Y")
+        st_hm = st_dt.strftime("%H:%M")
+        if en.lower().startswith("now") or en in ("-", "Active", "Ongoing", "Sekarang"):
+            en_hm = "Ongoing"
+        else:
+            try:
+                en_dt = datetime.strptime(en[:19], "%Y-%m-%d %H:%M:%S")
+                en_hm = en_dt.strftime("%H:%M")
+            except Exception:
+                en_hm = en[11:16] if len(en) >= 16 else en
+        return (date_lbl, f"{st_hm} – {en_hm}")
+    except Exception:
+        return (st[:10], st[11:16] if len(st) >= 16 else "-")
+
+
+def _build_cellular_section_banner(title: str, subtitle: str, badge_text: str, accent_hex: str, content_w: float) -> Table:
+    """Crisp executive section banner matching the UI's CPU–Modem / Cellular Network tabs."""
+    banner = Table(
+        [[
+            Paragraph(
+                f"<b><font size=10 color='#0F172A'>{title}</font></b> &nbsp;"
+                f"<font size=7.8 color='#64748B'>{subtitle}</font>",
+                ParagraphStyle("SecBanL", fontName="Helvetica", leading=12),
+            ),
+            Paragraph(
+                f"<font size=7.8 color='{accent_hex}'><b>{badge_text}</b></font>",
+                ParagraphStyle("SecBanR", fontName="Helvetica", leading=12, alignment=2),
+            ),
+        ]],
+        colWidths=[content_w - 155.0, 155.0],
+        hAlign="LEFT",
+    )
+    banner.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+        ("BOX", (0, 0), (-1, -1), 0.6, BORDER_COLOR),
+        ("LINEBEFORE", (0, 0), (0, -1), 3.0, colors.HexColor(accent_hex)),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    return banner
+
+
+def _build_cellular_single_bar_chart(
+    period_str: str,
+    daily_breakdown: List[Dict[str, Any]],
+    metric_key: str,
+    title: str,
+    content_w: float,
+):
+    """
+    Pixel-aligned proportional green/red Daily Uptime & Downtime bar chart
+    matching CellularReportDetailCard.tsx exactly (exact width = content_w, hAlign='LEFT').
+    """
+    start_day, end_day, days_in_month, month_str = _parse_period_days(period_str)
+    now = datetime.now(WIB)
+    today_day = now.day if now.strftime("%b %Y") == month_str else -1
+    bd_map = {int(r.get("day", 0)): r for r in daily_breakdown if r.get("day") is not None}
+
+    W = float(content_w)
+    H = 90.0
+    d = Drawing(W, H)
+    d.hAlign = "LEFT"
+
+    # Outer crisp white card (exact 0..W flush with tables)
+    d.add(Rect(0.3, 0.3, W - 0.6, H - 0.6, fillColor=colors.white, strokeColor=BORDER_COLOR, strokeWidth=0.6, rx=4, ry=4))
+
+    # Top header strip inside chart
+    y_top = H - 14.5
+    d.add(String(10, y_top, f"{title}  ({month_str})", fontName="Helvetica-Bold", fontSize=8, fillColor=DARK_COLOR))
+
+    # Right-aligned legend matching UI (Uptime green, Downtime red, Today blue)
+    d.add(Circle(W - 142, y_top + 2.5, 2.6, fillColor=colors.HexColor("#10B981"), strokeColor=None))
+    d.add(String(W - 136, y_top, "Uptime", fontName="Helvetica", fontSize=6.8, fillColor=MUTED_COLOR))
+
+    d.add(Circle(W - 96, y_top + 2.5, 2.6, fillColor=colors.HexColor("#EF4444"), strokeColor=None))
+    d.add(String(W - 90, y_top, "Downtime", fontName="Helvetica", fontSize=6.8, fillColor=MUTED_COLOR))
+
+    d.add(Circle(W - 42, y_top + 2.5, 2.6, fillColor=colors.HexColor("#2563EB"), strokeColor=None))
+    d.add(String(W - 36, y_top, "Today", fontName="Helvetica", fontSize=6.8, fillColor=MUTED_COLOR))
+
+    d.add(Rect(10, H - 21.5, W - 20, 0.5, fillColor=colors.HexColor("#F1F5F9"), strokeColor=None))
+
+    # Day columns (01 .. days_in_month)
+    x_left = 10.0
+    avail_w = W - 20.0
+    slot_w = avail_w / float(days_in_month)
+    bar_w = max(6.0, slot_w - 2.8)
+    y_num = H - 33.5
+    bar_bottom = 9.0
+    bar_h = 41.0
+
+    for day in range(1, days_in_month + 1):
+        x = x_left + (day - 1) * slot_w + (slot_w - bar_w) / 2.0
+        day_str = f"{day:02d}"
+
+        if day == today_day:
+            d.add(Rect(x - 0.8, y_num - 2.2, bar_w + 1.6, 9.6, fillColor=colors.HexColor("#EFF6FF"), strokeColor=colors.HexColor("#93C5FD"), strokeWidth=0.5, rx=2, ry=2))
+            d.add(String(x + bar_w / 2.0, y_num, day_str, fontName="Helvetica-Bold", fontSize=5.6, fillColor=colors.HexColor("#2563EB"), textAnchor="middle"))
+        else:
+            r_chk = bd_map.get(day)
+            has_d = bool(r_chk and float(r_chk.get("observation_min") or 0) > 0)
+            d.add(String(x + bar_w / 2.0, y_num, day_str, fontName="Helvetica-Bold" if has_d else "Helvetica", fontSize=5.6, fillColor=colors.HexColor("#475569") if has_d else colors.HexColor("#94A3B8"), textAnchor="middle"))
+
+        r = bd_map.get(day)
+        obs = float(r.get("observation_min") or 0.0) if r else 0.0
+        if not r or obs <= 0.0 or day < start_day or day > end_day:
+            d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=colors.HexColor("#F1F5F9"), strokeColor=colors.HexColor("#E2E8F0"), strokeWidth=0.4, rx=2, ry=2))
+            continue
+
+        if metric_key == "cpu_modem":
+            up_m = float(r.get("cpu_modem_uptime_min", r.get("uptime_min", obs)))
+            down_m = float(r.get("cpu_modem_downtime_min", r.get("downtime_min", 0.0)))
+        else:
+            up_m = float(r.get("cellular_uptime_min", r.get("uptime_min", obs)))
+            down_m = float(r.get("cellular_downtime_min", r.get("downtime_min", 0.0)))
+
+        total_m = max(obs, up_m + down_m, 1.0)
+        if down_m <= 0.0:
+            stroke_c = colors.HexColor("#2563EB") if day == today_day else None
+            stroke_w = 0.9 if day == today_day else 0.0
+            d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=colors.HexColor("#10B981"), strokeColor=stroke_c, strokeWidth=stroke_w, rx=2, ry=2))
+        elif up_m <= 0.0:
+            d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=colors.HexColor("#EF4444"), strokeColor=None, rx=2, ry=2))
+        else:
+            red_h = max(4.0, min(bar_h - 4.0, (down_m / total_m) * bar_h))
+            green_h = bar_h - red_h
+            d.add(Rect(x, bar_bottom, bar_w, green_h, fillColor=colors.HexColor("#10B981"), strokeColor=None, rx=1.5, ry=1.5))
+            d.add(Rect(x, bar_bottom + green_h, bar_w, red_h, fillColor=colors.HexColor("#EF4444"), strokeColor=None, rx=1.5, ry=1.5))
+            if day == today_day:
+                d.add(Rect(x, bar_bottom, bar_w, bar_h, fillColor=None, strokeColor=colors.HexColor("#2563EB"), strokeWidth=0.9, rx=2, ry=2))
+
+    return [d, Spacer(1, 8)]
+
+
+def _build_subsystem_daily_table(
+    styles,
+    daily_breakdown: List[Dict[str, Any]],
+    metric_key: str,
+    title: str,
+    total_up_str: str,
+    total_down_str: str,
+    total_sla_str: str,
+    content_w: float,
+):
+    """Pixel-aligned Daily Breakdown table for a single subsystem (CPU – Modem or Cellular Network)."""
+    flowables = []
+    flowables.append(Paragraph(f"<b>{title}</b> &nbsp;<font color='#64748B' size=7.2>(Target SLA: ≥ 98.0%)</font>", styles["SectionHeader"]))
+
+    active_days = [r for r in daily_breakdown if float(r.get("observation_min") or 0.0) > 0.0]
+    if not active_days:
+        flowables.append(Paragraph("<i>No daily telemetry recorded for this period.</i>", styles["BodySmallMuted"]))
+        flowables.append(Spacer(1, 6))
+        return flowables
+
+    headers = ["Date", "Uptime", "Downtime", "SLA", "Status"]
+    rows = [[Paragraph(f"<b>{h}</b>", styles["TableHead"]) for h in headers]]
+
+    for r in active_days:
+        if metric_key == "cpu_modem":
+            up_m = float(r.get("cpu_modem_uptime_min", r.get("uptime_min", 0.0)))
+            down_m = float(r.get("cpu_modem_downtime_min", r.get("downtime_min", 0.0)))
+            sr = float(r.get("cpu_modem_success_rate", r.get("success_rate", 100.0)))
+        else:
+            up_m = float(r.get("cellular_uptime_min", r.get("uptime_min", 0.0)))
+            down_m = float(r.get("cellular_downtime_min", r.get("downtime_min", 0.0)))
+            sr = float(r.get("cellular_success_rate", r.get("success_rate", 100.0)))
+
+        is_ok = sr >= 98.0
+        st_lbl = "Achieved" if is_ok else "Not Achieved"
+        st_col = "#059669" if is_ok else "#DC2626"
+
+        rows.append([
+            Paragraph(f"<b>{r.get('date', '-')}</b> <font color='#64748B'>{r.get('day_name', '')}</font>", styles["TableCell"]),
+            Paragraph(f"<font color='#059669'><b>{_fmt_mins_hm(up_m)}</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{'#DC2626' if down_m > 0 else '#94A3B8'}'>{'<b>' if down_m > 0 else ''}{_fmt_mins_hm(down_m)}{'</b>' if down_m > 0 else ''}</font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{_sla_hex_color(sr)}'><b>{sr:.1f}%</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{st_col}'><b>{st_lbl}</b></font>", styles["TableCellCenter"]),
+        ])
+
+    try:
+        tot_num = float(str(total_sla_str).replace("%", "").strip())
+    except Exception:
+        tot_num = 100.0
+    tot_ok = tot_num >= 98.0
+    tot_col = "#059669" if tot_ok else "#DC2626"
+    tot_lbl = "Achieved" if tot_ok else "Not Achieved"
+
+    rows.append([
+        Paragraph(f"<b>Total ({len(active_days)} days)</b>", styles["TableCellBold"]),
+        Paragraph(f"<font color='#059669'><b>{total_up_str}</b></font>", styles["TableCellCenter"]),
+        Paragraph(f"<font color='{'#DC2626' if total_down_str not in ('0m', '-') else '#64748B'}'><b>{total_down_str}</b></font>", styles["TableCellCenter"]),
+        Paragraph(f"<font color='{_sla_hex_color(tot_num)}'><b>{total_sla_str}</b></font>", styles["TableCellCenter"]),
+        Paragraph(f"<font color='{tot_col}'><b>{tot_lbl}</b></font>", styles["TableCellCenter"]),
+    ])
+
+    w0 = 143.28
+    w_rest = (content_w - w0) / 4.0
+    table = Table(rows, colWidths=[w0, w_rest, w_rest, w_rest, w_rest], repeatRows=1, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), BG_HEADER),
+        ("GRID", (0, 0), (-1, -1), 0.45, BORDER_COLOR),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, BG_LIGHT]),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F1F5F9")),
+        ("LINEABOVE", (0, -1), (-1, -1), 1.0, BG_HEADER),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    flowables.append(table)
+    flowables.append(Spacer(1, 8))
+    return flowables
+
+
+def _build_subsystem_incident_table(styles, events: List[Dict[str, Any]], title: str, content_w: float):
+    """Pixel-aligned compact 1-line-per-incident table for a single subsystem."""
+    flowables = []
+    ev_count = len(events)
+    flowables.append(Paragraph(f"<b>{title}</b> &nbsp;<font color='#64748B' size=7.2>({ev_count} {'incident' if ev_count == 1 else 'incidents'})</font>", styles["SectionHeader"]))
+
+    if not events:
+        empty_tbl = Table(
+            [[Paragraph("<font color='#059669'><b>All Clear</b></font> &nbsp;—&nbsp; <font color='#475569'>No incidents recorded during this reporting period.</font>", styles["TableCell"])]],
+            colWidths=[content_w],
+            hAlign="LEFT",
+        )
+        empty_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#ECFDF5")),
+            ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#A7F3D0")),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ]))
+        flowables.append(empty_tbl)
+        return flowables
+
+    headers = ["No.", "Date", "Time (WIB)", "Incident", "Duration", "Status"]
+    rows = [[Paragraph(f"<b>{h}</b>", styles["TableHead"]) for h in headers]]
+
+    max_rows = 80
+    for idx, ev in enumerate(events[:max_rows], start=1):
+        is_active = str(ev.get("status") or "").lower() == "active" or str(ev.get("end_time") or "").lower().startswith("now")
+        st_color = "#DC2626" if is_active else "#059669"
+        st_text = "Active" if is_active else "Resolved"
+
+        _, inc_title = _clean_cellular_incident_label(ev)
+        d_lbl, t_lbl = _split_incident_datetime(ev.get("start_time", "-"), ev.get("end_time", "-"))
+        dur_str = str(ev.get("duration") or "-").replace("menit", "m").replace("jam", "h")
+
+        rows.append([
+            Paragraph(str(idx), styles["TableCellCenter"]),
+            Paragraph(d_lbl, styles["TableCellCenter"]),
+            Paragraph(t_lbl, styles["TableCellCenter"]),
+            Paragraph(f"<b>{inc_title}</b>", styles["TableCell"]),
+            Paragraph(f"<font color='#B45309'><b>{dur_str}</b></font>", styles["TableCellCenter"]),
+            Paragraph(f"<font color='{st_color}'><b>{st_text}</b></font>", styles["TableCellCenter"]),
+        ])
+
+    fixed_w = 28 + 70 + 82 + 60 + 62
+    inc_w = content_w - fixed_w
+    table = Table(rows, colWidths=[28, 70, 82, inc_w, 60, 62], repeatRows=1, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), BG_HEADER),
+        ("GRID", (0, 0), (-1, -1), 0.45, BORDER_COLOR),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, BG_LIGHT]),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.2),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    flowables.append(table)
+
+    if ev_count > max_rows:
+        flowables.append(Spacer(1, 4))
+        flowables.append(Paragraph(f"<i>Showing latest {max_rows} of {ev_count} recorded incidents.</i>", styles["BodySmallMuted"]))
+
+    return flowables
+
 
 def build_cellular_detail_pdf(
     detail: Dict[str, Any],
@@ -780,14 +1686,13 @@ def build_cellular_detail_pdf(
     date_range: Optional[str] = None,
 ) -> io.BytesIO:
     """
-    Builds the complete Cellular & Modem SLA diagnostic report:
-    1. Device & SIM Profile
-    2. 10 Executive Scorecards
-    3. Daily Status Timeline (Gateway & Modem tracks)
-    4. Incident & Disconnection Log
-    5. Daily SLA Breakdown Table (CPU – Modem & Network)
+    Pixel-Aligned Executive Cellular Performance Report matching CellularReportDetailCard.tsx:
+    - Exact shared CONTENT_W (A4 - 72pt) & hAlign='LEFT' across EVERY element (flush left/right edges)
+    - Page 1: Header + Unified Device Profile Card + 4 Executive KPI Cards + Section 1 (CPU – Modem)
+    - Page 2+: Clean PageBreak -> Section 2 (Cellular Network) with its own Chart, Daily Breakdown & Incident History
     """
     loc_name = detail.get("location") or gateway_id
+    content_w = float(A4[0] - 72.0)  # exact 523.2756pt printable width
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -796,96 +1701,259 @@ def build_cellular_detail_pdf(
         rightMargin=36,
         topMargin=36,
         bottomMargin=36,
-        title=loc_name,
+        title=f"Cellular Performance Report - {loc_name}",
         author="ProtectQube AIOps",
-        subject=f"Cellular & Modem Telemetry Diagnostic Report - {loc_name}",
+        subject=f"Cellular Performance Report - {loc_name}",
     )
     styles = _get_base_styles()
     story = []
-    period_str = detail.get("period") or (date_range if date_range else "08 Nov 2026 - 09 Nov 2026")
-    period_hours = detail.get("period_hours", "(20.6 hrs)")
 
-    # 1. Header
-    story.extend(_build_header_flowable(
-        title="Cellular & Modem Performance Diagnostic Report",
-        subtitle=f"Location: {loc_name}  |  Gateway ID: {gateway_id}  |  Period: {period_str}",
+    bd = detail.get("daily_breakdown", []) or []
+    active_days = [r for r in bd if float(r.get("observation_min") or 0.0) > 0.0]
+    full_period_str = detail.get("period") or date_range or "-"
+    effective_period = (
+        f"{active_days[0]['date']} – {active_days[-1]['date']}"
+        if len(active_days) >= 2
+        else (active_days[0]["date"] if len(active_days) == 1 else full_period_str)
+    )
+    period_hours = str(detail.get("period_hours") or "").strip().strip("()")
+    exported_str = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
+
+    # 1. Single Crisp Document Header (flush left & right to exact content_w)
+    hdr_tbl = Table(
+        [[
+            Paragraph(
+                "<font size=7.5 color='#2563EB'><b>PROTECTQUBE AIOPS</b></font><br/>"
+                "<font size=15 color='#0F172A'><b>Cellular Performance Report</b></font>",
+                ParagraphStyle("ExecHdrL", fontName="Helvetica", leading=16),
+            ),
+            Paragraph(
+                f"<font size=7.2 color='#64748B'>REPORTING PERIOD</font><br/>"
+                f"<font size=8.5 color='#0F172A'><b>{effective_period}</b>"
+                f"{f'  ({period_hours})' if period_hours else ''}</font><br/>"
+                f"<font size=7 color='#94A3B8'>Generated {exported_str}</font>",
+                ParagraphStyle("ExecHdrR", fontName="Helvetica", leading=10.5, alignment=2),
+            ),
+        ]],
+        colWidths=[content_w - 230.0, 230.0],
+        hAlign="LEFT",
+    )
+    hdr_tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(hdr_tbl)
+    story.append(HRFlowable(width=content_w, thickness=1.4, color=BG_HEADER, spaceBefore=2, spaceAfter=9, hAlign="LEFT"))
+
+    # 2. Unified Single-Table Device Profile Card (zero split seam, exact content_w)
+    raw_type = str(detail.get("type") or "-")
+    type_clean = "SmartBox Black" if "hitam" in raw_type.lower() else ("SmartBox White" if "putih" in raw_type.lower() else raw_type)
+    status_str = str(detail.get("status") or "Online")
+    is_online = status_str.lower() in ("online", "normal", "connected", "running")
+    st_hex = "#059669" if is_online else "#DC2626"
+
+    sim_st = str(detail.get("sim_status") or "-")
+    sim_dot = "#059669" if sim_st.lower() in ("active", "ready", "connected") else "#DC2626"
+
+    def _meta(lbl: str, val: str, dot: Optional[str] = None) -> Paragraph:
+        v_str = f"<font color='{dot}'>● </font><b>{val}</b>" if dot else f"<b>{val}</b>"
+        return Paragraph(f"<font size=6.2 color='#64748B'>{lbl.upper()}</font><br/><font size=8 color='#0F172A'>{v_str}</font>", styles["TableCell"])
+
+    meta_items = [
+        _meta("Client", str(detail.get("customer") or "-")),
+        _meta("Provider", str(detail.get("provider") or "-")),
+        _meta("Modem", str(detail.get("modem") or "-")),
+        _meta("SIM Status", sim_st, dot=sim_dot if sim_st != "-" else None),
+        _meta("IP Address", str(detail.get("ip_address") or "-")),
+    ]
+    meta_widths = [92.0, 90.0, 145.28, 86.0, 110.0]
+
+    profile_tbl = Table(
+        [
+            [
+                Paragraph(
+                    f"<b><font size=11 color='#0F172A'>{loc_name}</font></b><br/>"
+                    f"<font size=7.8 color='#64748B'>{gateway_id}  ·  {type_clean}</font>",
+                    ParagraphStyle("IdTitle", fontName="Helvetica", leading=13),
+                ),
+                "", "", "",
+                Paragraph(f"<font size=8 color='{st_hex}'><b>● {status_str.upper()}</b></font>", styles["TableCellRight"]),
+            ],
+            meta_items,
+        ],
+        colWidths=meta_widths,
+        hAlign="LEFT",
+    )
+    profile_tbl.setStyle(TableStyle([
+        ("SPAN", (0, 0), (3, 0)),
+        ("BACKGROUND", (0, 0), (-1, 0), BG_LIGHT),
+        ("BACKGROUND", (0, 1), (-1, 1), colors.white),
+        ("BOX", (0, 0), (-1, -1), 0.6, BORDER_COLOR),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.5, BORDER_COLOR),
+        ("LINEBEFORE", (1, 1), (-1, 1), 0.4, colors.HexColor("#F1F5F9")),
+        ("TOPPADDING", (0, 0), (-1, 0), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
+        ("TOPPADDING", (0, 1), (-1, 1), 5),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+        ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
+        ("VALIGN", (0, 1), (-1, 1), "TOP"),
+    ]))
+    story.append(profile_tbl)
+    story.append(Spacer(1, 8))
+
+    # 3. 4 Equal Executive KPI Cards (exact content_w, flush left & right)
+    cpu_up = str(detail.get("cpu_modem_uptime") or "-")
+    cpu_off = str(detail.get("cpu_modem_offline") or "0m")
+    cpu_pct = str(detail.get("cpu_modem_uptime_pct") or detail.get("success_rate") or "-")
+    net_up = str(detail.get("network_uptime") or "-")
+    net_off = str(detail.get("network_offline") or "0m")
+    net_pct = str(detail.get("network_uptime_pct") or "-")
+
+    try:
+        cpu_pct_num = float(cpu_pct.replace("%", "").strip())
+    except Exception:
+        cpu_pct_num = None
+    try:
+        net_pct_num = float(net_pct.replace("%", "").strip())
+    except Exception:
+        net_pct_num = None
+
+    avg_rsrp_raw = detail.get("avg_rsrp") if detail.get("avg_rsrp") is not None else detail.get("network_avg_rsrp")
+    avg_rsrp = "-" if (avg_rsrp_raw is None or str(avg_rsrp_raw).strip() in ("", "-", "None", "0")) else (
+        str(avg_rsrp_raw) if str(avg_rsrp_raw).endswith("dBm") else f"{avg_rsrp_raw} dBm"
+    )
+    sig_qual = _signal_quality_label(avg_rsrp)
+    ping_str = str(detail.get("avg_response_time") or "-")
+    sig_sub = " · ".join([p for p in [sig_qual, ping_str if ping_str != "-" else ""] if p]) or "-"
+
+    avg_temp_raw = detail.get("avg_modem_temp") if detail.get("avg_modem_temp") is not None else detail.get("network_avg_temp")
+    avg_temp = "-" if (avg_temp_raw is None or str(avg_temp_raw).strip() in ("", "-", "None")) else (
+        str(avg_temp_raw) if str(avg_temp_raw).endswith(("°C", "C")) else f"{avg_temp_raw}°C"
+    )
+    temp_sub = str(detail.get("temp_range") or "-")
+    temp_col = "#DC2626" if temp_sub == "High" else ("#D97706" if temp_sub == "Elevated" else "#0F172A")
+
+    all_events = detail.get("trouble_events", []) or []
+    cpu_events = [ev for ev in all_events if str(ev.get("metric") or "").lower() == "cpu_modem" or str(ev.get("category") or "") == "CPU - Modem"]
+    net_events = [ev for ev in all_events if ev not in cpu_events]
+
+    gap = 7.0
+    card_w = (content_w - 3.0 * gap) / 4.0
+
+    def _kpi_box(label: str, big_val: str, big_color: str, line1: str, line2: str) -> Table:
+        body = (
+            f"<font size=6.4 color='#64748B'><b>{label.upper()}</b></font><br/>"
+            f"<font size=14 color='{big_color}'><b>{big_val}</b></font><br/>"
+            f"<font size=7 color='#334155'>{line1}</font><br/>"
+            f"<font size=6.8 color='#64748B'>{line2}</font>"
+        )
+        t = Table([[Paragraph(body, ParagraphStyle("KpiB", fontName="Helvetica", leading=12.5))]], colWidths=[card_w])
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+            ("BOX", (0, 0), (-1, -1), 0.6, BORDER_COLOR),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ]))
+        return t
+
+    kpi_strip = Table(
+        [[
+            _kpi_box("CPU – Modem SLA", cpu_pct, _sla_hex_color(cpu_pct_num), f"Uptime {cpu_up}", f"Downtime {cpu_off}"),
+            "",
+            _kpi_box("Cellular Connection SLA", net_pct, _sla_hex_color(net_pct_num), f"Uptime {net_up}", f"Downtime {net_off}"),
+            "",
+            _kpi_box("Avg Signal", avg_rsrp, "#0F172A", sig_sub, "Average RSRP"),
+            "",
+            _kpi_box("Avg Modem Temp", avg_temp, temp_col, temp_sub, f"{len(all_events)} total incidents"),
+        ]],
+        colWidths=[card_w, gap, card_w, gap, card_w, gap, card_w],
+        hAlign="LEFT",
+    )
+    kpi_strip.setStyle(TableStyle([
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story.append(kpi_strip)
+    story.append(Spacer(1, 10))
+
+    # ─── SECTION 1: CPU – MODEM (Page 1) ──────────────────────────────────────
+    story.append(_build_cellular_section_banner(
+        title="1. CPU – Modem",
+        subtitle="Device to Modem USB Communication",
+        badge_text=f"SLA {cpu_pct}  ·  {len(cpu_events)} {'Incident' if len(cpu_events) == 1 else 'Incidents'}",
+        accent_hex="#2563EB",
+        content_w=content_w,
+    ))
+    story.append(Spacer(1, 6))
+    story.extend(_build_cellular_single_bar_chart(
+        period_str=full_period_str,
+        daily_breakdown=bd,
+        metric_key="cpu_modem",
+        title="Daily Uptime & Downtime: CPU – Modem",
+        content_w=content_w,
+    ))
+    story.extend(_build_subsystem_daily_table(
         styles=styles,
+        daily_breakdown=bd,
+        metric_key="cpu_modem",
+        title="Daily Breakdown: CPU – Modem",
+        total_up_str=cpu_up,
+        total_down_str=cpu_off,
+        total_sla_str=cpu_pct,
+        content_w=content_w,
+    ))
+    story.extend(_build_subsystem_incident_table(
+        styles=styles,
+        events=cpu_events,
+        title="Incident History: CPU – Modem",
+        content_w=content_w,
     ))
 
-    # 2. Profile Section
-    left_meta = [
-        ("Type", str(detail.get("type", "SmartBox Hitam"))),
-        ("Modem Device", str(detail.get("modem", "Quectel Android"))),
-        ("Provider", str(detail.get("provider", "IND TELKOMSEL"))),
-    ]
-    right_meta = [
-        ("SIM Card No.", str(detail.get("sim_number", "-"))),
-        ("Remaining Quota", str(detail.get("quota_main_gb", "15.4 GB"))),
-        ("Cellular IP", str(detail.get("ip_address", "10.12.44.18"))),
-    ]
-    story.append(_build_profile_section(styles, loc_name, gateway_id, left_meta, right_meta, status_str=detail.get("status", "Connected")))
+    # ─── CLEAN PAGE BREAK BEFORE SECTION 2 ────────────────────────────────────
+    story.append(PageBreak())
+
+    # ─── SECTION 2: CELLULAR NETWORK (Starts cleanly at top of next page) ─────
+    story.append(_build_cellular_section_banner(
+        title="2. Cellular Connection",
+        subtitle="SIM & Mobile Internet Data Connection",
+        badge_text=f"SLA {net_pct}  ·  {len(net_events)} {'Incident' if len(net_events) == 1 else 'Incidents'}",
+        accent_hex="#0D9488",
+        content_w=content_w,
+    ))
     story.append(Spacer(1, 6))
-
-    # 3. 10 Executive Scorecards
-    cpu_up = detail.get("cpu_modem_uptime", "20h 34m")
-    cpu_up_pct = detail.get("cpu_modem_uptime_pct", "100.0%")
-    cpu_off = detail.get("cpu_modem_offline", "0m")
-    cpu_off_pct = detail.get("cpu_modem_offline_pct", "0.0%")
-    sr = detail.get("success_rate", "100.0%")
-    bd = detail.get("daily_breakdown", [])
-    days_cnt = len(bd) if bd else 2
-    sr_checks = detail.get("success_rate_checks", f"({days_cnt} / {days_cnt} days)")
-
-    net_up = detail.get("network_uptime", "20h 34m")
-    net_up_pct = detail.get("network_uptime_pct", "100.0%")
-    net_off = detail.get("network_offline", "0m")
-    net_off_pct = detail.get("network_offline_pct", "0.0%")
-    net_sr = detail.get("network_success_rate", "100.0%")
-    if isinstance(net_sr, (int, float)):
-        net_sr_str = f"{net_sr}%"
-    else:
-        net_sr_str = str(net_sr) if "%" in str(net_sr) else f"{net_sr}%"
-
-    avg_rsrp = str(detail.get("avg_rsrp", detail.get("network_avg_rsrp", "-85 dBm")))
-    if not avg_rsrp.endswith("dBm"):
-        avg_rsrp = f"{avg_rsrp} dBm"
-    avg_temp = str(detail.get("avg_modem_temp", detail.get("network_avg_temp", "42°C")))
-    if not avg_temp.endswith("°C") and not avg_temp.endswith("C"):
-        avg_temp = f"{avg_temp}°C"
-
-    events = detail.get("trouble_events", [])
-    ev_count = len(events)
-
-    # 10 KPI cards matching UI symmetry:
-    # Row 1: Period, CPU Uptime, CPU Downtime, CPU Success Rate, Avg Signal (RSRP)
-    # Row 2: Network Uptime, Network Downtime, Network Success Rate, Avg Modem Temp, Total Incidents
-    cards = [
-        {"title": "Period", "val": period_str, "sub": period_hours, "color": "#0F172A"},
-        {"title": "CPU – Modem Uptime", "val": cpu_up, "sub": cpu_up_pct, "color": "#00A862"},
-        {"title": "CPU – Modem Downtime", "val": cpu_off, "sub": cpu_off_pct, "color": "#E2445C" if cpu_off != "0m" else "#0F172A"},
-        {"title": "Success Rate", "val": sr, "sub": sr_checks, "color": "#00A862"},
-        {"title": "Avg Signal (RSRP)", "val": avg_rsrp, "sub": "LTE Band", "color": "#0073EA"},
-        {"title": "Network Uptime", "val": net_up, "sub": net_up_pct, "color": "#00A862"},
-        {"title": "Network Downtime", "val": net_off, "sub": net_off_pct, "color": "#E2445C" if net_off != "0m" else "#0F172A"},
-        {"title": "Network Success Rate", "val": net_sr_str, "sub": sr_checks, "color": "#00A862"},
-        {"title": "Avg Modem Temp", "val": avg_temp, "sub": "Normal Operating", "color": "#0F172A"},
-        {"title": "Total Incidents", "val": f"{ev_count} events", "sub": "Recorded", "color": "#F59E0B" if ev_count > 0 else "#00A862"},
-    ]
-    story.append(_build_kpi_cards(styles, cards))
-    story.append(Spacer(1, 6))
-
-    # 4. Daily Status Timeline (Gateway & Modem tracks)
-    tracks = [
-        {"name": "Gateway", "key": "gateway"},
-        {"name": "Modem", "key": "modem"},
-    ]
-    story.extend(_build_timeline_section(styles, period_str, bd, tracks))
-
-    # 5. Incident & Disconnection Log
-    story.extend(_build_incident_table(styles, events, title="Cellular Network Disconnection Logs"))
-
-    # 6. Daily SLA Breakdown
-    story.extend(_build_daily_sla_table(styles, bd, metric_type="cellular"))
+    story.extend(_build_cellular_single_bar_chart(
+        period_str=full_period_str,
+        daily_breakdown=bd,
+        metric_key="cellular",
+        title="Daily Uptime & Downtime: Cellular Connection",
+        content_w=content_w,
+    ))
+    story.extend(_build_subsystem_daily_table(
+        styles=styles,
+        daily_breakdown=bd,
+        metric_key="cellular",
+        title="Daily Breakdown: Cellular Connection",
+        total_up_str=net_up,
+        total_down_str=net_off,
+        total_sla_str=net_pct,
+        content_w=content_w,
+    ))
+    story.extend(_build_subsystem_incident_table(
+        styles=styles,
+        events=net_events,
+        title="Incident History: Cellular Connection",
+        content_w=content_w,
+    ))
 
     doc.build(story, canvasmaker=NumberedCanvas)
     buffer.seek(0)
@@ -929,54 +1997,57 @@ def build_health_detail_pdf(
     # 1. Header
     story.extend(_build_header_flowable(
         title="System Health & Hardware Performance Report",
-        subtitle=f"Location: {loc_name}  |  Gateway ID: {gateway_id}  |  Period: {period_str}",
+        subtitle=f"Location: {loc_name}  |  Device ID: {gateway_id}  |  Client: {detail.get('customer') or '-'}  |  Period: {period_str}",
         styles=styles,
     ))
 
-    # 2. Profile Section
+    # 2. Profile Section (100% real telemetry or '-', zero fake fallbacks)
     left_meta = [
-        ("Type", str(detail.get("type", "SmartBox Hitam"))),
-        ("CPU Specs", str(detail.get("cpu_spec", "Quad-Core ARM Cortex-A53"))),
-        ("RAM Specs", str(detail.get("ram_spec", "2 GB LPDDR4"))),
+        ("Client", str(detail.get("customer") or "-")),
+        ("Type", str(detail.get("type") or "-")),
+        ("CPU Specs", str(detail.get("cpu_spec") or "-")),
+        ("RAM Specs", str(detail.get("ram_spec") or "-")),
     ]
     right_meta = [
-        ("Storage Specs", str(detail.get("sd_spec", "32 GB High-Endurance MicroSD"))),
-        ("Modem Specs", str(detail.get("modem_spec", "Quectel EG25-G 4G LTE"))),
+        ("Storage Specs", str(detail.get("sd_spec") or "-")),
+        ("Modem Specs", str(detail.get("modem_spec") or "-")),
+        ("Provider", str(detail.get("provider_spec") or "-")),
         ("Location", loc_name),
     ]
-    story.append(_build_profile_section(styles, loc_name, gateway_id, left_meta, right_meta, status_str=detail.get("status", "Normal")))
+    story.append(_build_profile_section(styles, loc_name, gateway_id, left_meta, right_meta, status_str=detail.get("status") or "Online"))
     story.append(Spacer(1, 6))
 
     # 3. 10 Executive Scorecards
     bd = detail.get("daily_breakdown", [])
-    days_cnt = len(bd) if bd else 2
 
-    cpu_avg = detail.get("cpu_avg", 24)
-    cpu_max = detail.get("cpu_max", 35)
-    ram_avg = detail.get("ram_avg", 49)
-    ram_max = detail.get("ram_max", 58)
-    sd_avg = detail.get("sd_avg", 86)
-    sd_life = detail.get("sd_life_pct", 94)
-    temp_avg = detail.get("temp_avg", 42)
-    temp_max = detail.get("temp_max", 48)
+    cpu_avg = detail.get("cpu_avg", 0)
+    cpu_max = detail.get("cpu_max", 0)
+    ram_avg = detail.get("ram_avg", 0)
+    ram_max = detail.get("ram_max", 0)
+    sd_avg = detail.get("sd_avg", 0)
+    sd_life = detail.get("sd_life_pct", 0)
+    temp_avg = detail.get("temp_avg", 0)
+    temp_max = detail.get("temp_max", 0)
 
     events = detail.get("trouble_events", []) or detail.get("events", [])
     ev_count = len(events)
 
-    up_dur = detail.get("uptime_duration", "0h 00m")
+    up_dur = detail.get("uptime_duration", "0m")
     down_dur = detail.get("downtime_duration", "0m")
     up_pct = str(detail.get("uptime_pct", "100%"))
     if not up_pct.endswith("%"):
         up_pct = f"{up_pct}%"
-    sla_status = detail.get("sla_status", "Met")
-    sla_color = "#00A862" if sla_status == "Met" else "#E2445C"
+    sla_status = detail.get("sla_status") or "Achieved"
+    is_achieved = sla_status in ("Achieved", "Met")
+    sla_status_label = "Achieved" if is_achieved else "Not Achieved"
+    sla_color = "#00A862" if is_achieved else "#E2445C"
 
     cards = [
         {"title": "Period", "val": period_str, "sub": period_hours, "color": "#0F172A"},
-        {"title": "Device Uptime", "val": up_dur, "sub": f"Target {detail.get('sla_target_hours', '99.5%')}", "color": "#00A862"},
-        {"title": "Device Downtime", "val": down_dur, "sub": f"Allowed {detail.get('sla_downtime_allowed', '3h 43m')}", "color": "#E2445C" if down_dur not in ["0m", "0h 00m", "-"] else "#00A862"},
-        {"title": "Device Success Rate", "val": up_pct, "sub": f"SLA {sla_status}", "color": sla_color},
-        {"title": "Hardware Incidents", "val": f"{ev_count} events", "sub": "Recorded", "color": "#F59E0B" if ev_count > 0 else "#00A862"},
+        {"title": "Device Uptime", "val": up_dur, "sub": f"Target {detail.get('sla_target_hours') or '98.0%'}", "color": "#00A862"},
+        {"title": "Device Downtime", "val": down_dur, "sub": f"Allowed {detail.get('sla_downtime_allowed') or '-'}", "color": "#E2445C" if down_dur not in ["0m", "0h 00m", "-"] else "#00A862"},
+        {"title": "Device Success Rate", "val": up_pct, "sub": f"SLA {sla_status_label} (Target 98.0%)", "color": sla_color},
+        {"title": "Device Incidents", "val": f"{ev_count} events", "sub": "Recorded", "color": "#F59E0B" if ev_count > 0 else "#00A862"},
         {"title": "Average CPU", "val": f"{cpu_avg}%", "sub": f"Peak {cpu_max}%", "color": "#00A862" if cpu_avg < 70 else "#F59E0B"},
         {"title": "Average RAM", "val": f"{ram_avg}%", "sub": f"Peak {ram_max}%", "color": "#00A862" if ram_avg < 80 else "#F59E0B"},
         {"title": "Storage Usage", "val": f"{sd_avg}%", "sub": f"Peak {detail.get('sd_max', 0)}%", "color": "#0073EA"},
@@ -986,17 +2057,97 @@ def build_health_detail_pdf(
     story.append(_build_kpi_cards(styles, cards))
     story.append(Spacer(1, 6))
 
-    # 4. Daily Status Timeline (Gateway & System tracks)
+    # 4. Daily Status Timeline (Device & Hardware tracks)
     tracks = [
-        {"name": "Gateway", "key": "gateway"},
+        {"name": "Device", "key": "gateway"},
         {"name": "Hardware", "key": "health"},
     ]
     story.extend(_build_timeline_section(styles, period_str, bd, tracks))
 
-    # 5. Incident & Threshold Violation Log
-    story.extend(_build_incident_table(styles, events, title="Hardware Event & Alert Logs"))
+    # 5. Incident & Outage Log
+    story.extend(_build_incident_table(styles, events, title="Device & System Incident History"))
 
     # 6. Daily SLA Breakdown Table
+    story.extend(_build_daily_sla_table(styles, bd, metric_type="health"))
+
+    doc.build(story, canvasmaker=NumberedCanvas)
+    buffer.seek(0)
+    return buffer
+
+
+def build_sla_detail_pdf(
+    detail: Dict[str, Any],
+    gateway_id: str,
+    date_range: Optional[str] = None,
+) -> io.BytesIO:
+    """
+    Builds executive SLA compliance PDF for a single device:
+    1. Device Profile (Location, Device ID, Client, Type, Hardware)
+    2. Executive Scorecards (Overall SLA, Failure Rate, Device, DVR, Network, Incidents)
+    3. Daily Status Timeline (Device, DVR, Network)
+    4. Incident History & Daily SLA Breakdown
+    """
+    loc_name = detail.get("location") or gateway_id
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=36,
+        rightMargin=36,
+        topMargin=36,
+        bottomMargin=36,
+        title=loc_name,
+        author="ProtectQube AIOps",
+        subject=f"SLA Compliance Report - {loc_name}",
+    )
+    styles = _get_base_styles()
+    story = []
+
+    period_str = detail.get("period") or (date_range if date_range else "Current Month")
+    period_hours = detail.get("period_hours", "-")
+
+    story.extend(_build_header_flowable(
+        title="Service Level Agreement (SLA) Compliance Report",
+        subtitle=f"Location: {loc_name}  |  Device ID: {gateway_id}  |  Client: {detail.get('customer') or '-'}  |  Period: {period_str}",
+        styles=styles,
+    ))
+
+    left_meta = [
+        ("Client", str(detail.get("customer") or "-")),
+        ("Type", str(detail.get("type") or "-")),
+        ("Hardware", str(detail.get("hardware_model") or "-")),
+    ]
+    right_meta = [
+        ("Device Status", str(detail.get("smartbox_status") or "Offline")),
+        ("DVR Status", str(detail.get("dvr_status") or "-")),
+        ("Cellular Status", str(detail.get("network_status") or "-")),
+    ]
+    story.append(_build_profile_section(styles, loc_name, gateway_id, left_meta, right_meta, status_str=detail.get("status") or "Online"))
+    story.append(Spacer(1, 6))
+
+    sla_pct = float(detail.get("sla_uptime_pct") or 0.0)
+    fail_pct = float(detail.get("sla_failure_rate_pct") or 0.0)
+    meets = bool(detail.get("meets_sla", sla_pct >= 98.0))
+    events = detail.get("trouble_events", []) or []
+    bd = detail.get("daily_breakdown", []) or []
+
+    cards = [
+        {"title": "Overall SLA", "val": f"{sla_pct:.2f}%", "sub": "Achieved (Target 98%)" if meets else "Not Achieved (Target 98%)", "color": "#00A862" if meets else "#E2445C"},
+        {"title": "Failure Rate", "val": f"{fail_pct:.2f}%", "sub": f"Period {period_hours}", "color": "#E2445C" if fail_pct > 2.0 else "#00A862"},
+        {"title": "Device Uptime", "val": f"{detail.get('smartbox_uptime_pct', 0)}%", "sub": f"Up {detail.get('smartbox_uptime_duration', '0m')}", "color": "#0073EA"},
+        {"title": "DVR Uptime", "val": f"{detail.get('dvr_uptime_pct', 0)}%", "sub": f"Up {detail.get('dvr_uptime_duration', '0m')}", "color": "#00A862"},
+        {"title": "Cellular Uptime", "val": f"{detail.get('network_uptime_pct', 0)}%", "sub": f"Up {detail.get('network_uptime_duration', '0m')}", "color": "#7C3AED"},
+    ]
+    story.append(_build_kpi_cards(styles, cards))
+    story.append(Spacer(1, 6))
+
+    tracks = [
+        {"name": "Device", "key": "gateway"},
+        {"name": "DVR", "key": "dvr"},
+        {"name": "Cellular", "key": "cellular"},
+    ]
+    story.extend(_build_timeline_section(styles, period_str, bd, tracks))
+    story.extend(_build_incident_table(styles, events[:25], title="Combined Incident History"))
     story.extend(_build_daily_sla_table(styles, bd, metric_type="health"))
 
     doc.build(story, canvasmaker=NumberedCanvas)

@@ -1111,11 +1111,19 @@ class SystemHealthService:
         putih_offline = sum(1 for g in putih_gws if g.get("status") == "Offline")
 
         hw_issue_cnt = 0
+        hitam_issue = 0
+        putih_issue = 0
         for g in gateways:
             if g.get("status") == "Online":
                 if evaluate_hardware_health(g.get("table_item", {}), g.get("raw_payload"))["is_issue"]:
                     hw_issue_cnt += 1
+                    if "hitam" in str(g.get("type", "")).lower():
+                        hitam_issue += 1
+                    elif "putih" in str(g.get("type", "")).lower():
+                        putih_issue += 1
         healthy_cnt = max(0, online_cnt - hw_issue_cnt)
+        hitam_healthy = max(0, hitam_online - hitam_issue)
+        putih_healthy = max(0, putih_online - putih_issue)
 
         return {
             "total_gateways": total,
@@ -1137,8 +1145,8 @@ class SystemHealthService:
                 "total": hitam_total,
                 "online": hitam_online,
                 "offline": hitam_offline,
-                "healthy": hitam_online,
-                "warning": 0,
+                "healthy": hitam_healthy,
+                "warning": hitam_issue,
                 "critical": hitam_offline,
             },
             "smartbox_putih": {
@@ -1147,8 +1155,8 @@ class SystemHealthService:
                 "total": putih_total,
                 "online": putih_online,
                 "offline": putih_offline,
-                "healthy": putih_online,
-                "warning": 0,
+                "healthy": putih_healthy,
+                "warning": putih_issue,
                 "critical": putih_offline,
             },
         }
@@ -1965,12 +1973,12 @@ class SystemHealthService:
                 if ev_start and today_iso not in ev_start and not ev_start.startswith(today_display):
                     continue
                 # For System Health: skip cellular and DVR camera metrics here so they belong strictly to their respective pages
-                if ev_metric in ["cellular", "cpu_modem", "modem", "dvr", "recording", "camera"]:
+                if ev_metric in ["cellular", "cpu_modem", "modem", "dvr", "cpu_dvr", "nvr", "recording", "camera"]:
                     continue
 
                 raw_title = ev.get("title") or ev.get("description") or "System Health Incident Alert"
                 tl_low = raw_title.lower()
-                if any(k in tl_low for k in ["cellular", "modem usb", "sim card", "sim not detected", "nvr", "dvr", "kamera", "camera", "rekaman"]):
+                if any(k in tl_low for k in ["cellular", "modem usb", "modem ", "sim card", "sim not detected", "sim ", "csq", "nvr", "dvr", "cctv", "kamera", "camera", "rekaman", "recording"]):
                     continue
                 ev_title = self._translate_log_to_en(raw_title)
                 ev_title = re.sub(r"\bGateway\b", "Device", ev_title)

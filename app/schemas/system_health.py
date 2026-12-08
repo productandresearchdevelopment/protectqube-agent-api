@@ -21,6 +21,8 @@ class SystemHealthSummary(BaseModel):
     offline_percent: Optional[float] = 0.0
     healthy: Optional[int] = 0
     healthy_percent: Optional[float] = 0.0
+    hardware_issue: Optional[int] = 0
+    hardware_issue_percent: Optional[float] = 0.0
     warning: Optional[int] = 0
     warning_percent: Optional[float] = 0.0
     critical: Optional[int] = 0

@@ -22,7 +22,7 @@ class CellularReportItem(BaseModel):
     
     network_uptime: str
     network_offline: str
-    network_success_rate: Optional[float] = 98.2
+    network_success_rate: Optional[float] = None
     network_avg_rsrp: Optional[float] = None
     network_avg_temp: Optional[float] = None
 
@@ -45,6 +45,7 @@ class ReportPaginationInfo(BaseModel):
 class CellularReportData(BaseModel):
     gateways: List[CellularReportItem]
     pagination: ReportPaginationInfo
+    client_options: Optional[List[str]] = None
 
 
 class CellularReportResponse(BaseModel):
@@ -136,6 +137,7 @@ class DailySlaSummary(BaseModel):
 
 class CellularReportGatewayDetail(BaseModel):
     id: str
+    customer: Optional[str] = None
     status: str
     location: str
     type: str

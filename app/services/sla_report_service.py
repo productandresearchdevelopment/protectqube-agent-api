@@ -23,6 +23,8 @@ class SLAReportService:
     def __init__(self):
         self._live_gateways: Dict[str, Dict[str, Any]] = {}
         self._device_locations: Dict[str, str] = {}
+        self._report_cache: Dict[str, Any] = {}
+        self._inactive_count_cache: tuple = (0.0, 0)
         self._load_persisted_telemetry()
 
     def _cache_path(self) -> str:
@@ -98,7 +100,7 @@ class SLAReportService:
             "location": location_name,
             "type": box_type,
             "customer": customer,
-            "hardware_model": hw.get("model") or hw.get("type") or "Raspberry Pi 3B+",
+            "hardware_model": hw.get("model") or hw.get("type") or "-",
             "last_update": last_update,
             "raw": nms_payload,
         }
@@ -110,6 +112,8 @@ class SLAReportService:
         sla_status: Optional[str] = None,
         date_range: Optional[str] = None,
         client: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = "desc",
         page: int = 1,
         page_size: int = 50,
     ) -> Dict[str, Any]:
@@ -123,6 +127,67 @@ class SLAReportService:
         from app.services.health_report_service import health_report_service
         from app.services.dvr_report_service import dvr_report_service
         from app.services.cellular_report_service import cellular_report_service
+
+        req_dr = date_range or get_default_period_str()
+
+        # Fast 60-second cache for full-fleet SLA evaluation (keyed by filter criteria; sorting & pagination run live)
+        cache_key = (
+            req_dr,
+            (search or "").strip().lower(),
+            (gateway_type or "").strip().lower(),
+            (sla_status or "").strip().lower(),
+            (client or "").strip().lower(),
+        )
+        now_cache_ts = time.time()
+        cached_entry = getattr(self, "_report_cache", {}).get(cache_key)
+        if cached_entry and (now_cache_ts - cached_entry["ts"]) < 60.0:
+            rows_work = [dict(r) for r in cached_entry["rows"]]
+            if sort_by and sort_by.strip():
+                sb = sort_by.strip().lower()
+                rev = str(sort_dir or "desc").lower() == "desc"
+
+                def _cached_sort_key(row: Dict[str, Any]):
+                    if sb == "location":
+                        return str(row.get("location") or "").lower()
+                    if sb in ("customer", "client"):
+                        return str(row.get("customer") or "").lower()
+                    if sb in ("type", "tipe"):
+                        return str(row.get("type") or "").lower()
+                    if sb == "smartbox_status":
+                        return 2 if row.get("smartbox_status") == "Online" else 0
+                    if sb == "dvr_status":
+                        st = row.get("dvr_status")
+                        return 2 if st in ("Connected", "Online") else (1 if st == "-" else 0)
+                    if sb == "network_status":
+                        st = row.get("network_status")
+                        return 2 if st in ("Connected", "Online") else (1 if st == "-" else 0)
+                    if sb in ("smartbox_uptime_pct", "dvr_uptime_pct", "network_uptime_pct", "sla_uptime_pct", "sla_failure_rate_pct"):
+                        return float(row.get(sb) or 0.0)
+                    return float(row.get("sla_uptime_pct") or 0.0)
+
+                rows_work.sort(key=_cached_sort_key, reverse=rev)
+
+            tot_c = len(rows_work)
+            tot_p = max(1, (tot_c + page_size - 1) // page_size)
+            cur_p = max(1, min(page, tot_p))
+            s_i = (cur_p - 1) * page_size
+            e_i = min(s_i + page_size, tot_c)
+            pg_rows = rows_work[s_i:e_i]
+            for r_i, rg in enumerate(pg_rows, start=s_i + 1):
+                rg["no"] = r_i
+            return {
+                "gateways": pg_rows,
+                "summary": cached_entry["summary"],
+                "pagination": {
+                    "total_items": tot_c,
+                    "total_pages": tot_p,
+                    "current_page": cur_p,
+                    "page_size": page_size,
+                    "showing_start": s_i + 1 if tot_c > 0 else 0,
+                    "showing_end": e_i,
+                },
+                "client_options": cached_entry["client_options"],
+            }
 
         all_items = list(self._live_gateways.values())
 
@@ -176,7 +241,6 @@ class SLAReportService:
 
         # Preload incident alerts for ALL filtered devices in one single SQL query so Summary KPIs cover full fleet
         filtered_dev_ids = [item["device_id"] for item in filtered]
-        req_dr = date_range or get_default_period_str()
         preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(filtered_dev_ids, date_range_str=req_dr)
 
         all_sla_rows: List[Dict[str, Any]] = []
@@ -184,93 +248,65 @@ class SLAReportService:
             dev_id = item["device_id"]
             live_pl = item.get("raw") or health_report_service._live_gateways.get(dev_id, {}).get("raw_payload")
 
-            # Calculate authentic domain SLA using preloaded alerts
-            sla = sla_calculator_service.calculate_device_sla(
+            # 1. Device / SmartBox SLA (exclude_device_offline=False -> 100% parity with Report System Health)
+            sla_dev = sla_calculator_service.calculate_device_sla(
                 device_id=dev_id,
                 live_payload=live_pl,
                 date_range_str=req_dr,
                 skip_history_rows=True,
                 preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                exclude_device_offline=False,
+            )
+            # 2. Subsystem SLA for DVR & Network (exclude_device_offline=True -> 100% parity with Report DVR & Report Cellular)
+            sla_sub = sla_calculator_service.calculate_device_sla(
+                device_id=dev_id,
+                live_payload=live_pl,
+                date_range_str=req_dr,
+                skip_history_rows=True,
+                preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                exclude_device_offline=True,
             )
 
-            # 1. Smartbox Uptime (Persis kolom UPTIME di Report Health)
-            gw_sla = float(sla.get("gateway_sla_pct", 100.0))
-            sb_dur = str(sla.get("gateway_uptime_str") or "0m")
+            # Pillar 1: Device Uptime (matches Report System Health 100%)
+            gw_sla = float(sla_dev.get("gateway_sla_pct", 100.0))
+            sb_dur = str(sla_dev.get("gateway_uptime_str") or "0m")
 
-            # 2. DVR Uptime (Persis kolom UPTIME di Report DVR: (CPU-DVR + Camera Status + Recording) / 3)
-            cpu_dvr_sr = float(sla.get("cpu_dvr_success_rate", sla.get("gateway_sla_pct", 100.0)))
-            rec_sr = float(sla.get("dvr_sla_pct", 100.0))
+            # Pillar 2: DVR Uptime (matches Report DVR 100%: (CPU-DVR + Camera Status + Recording) / 3)
+            cpu_dvr_sr = float(sla_sub.get("cpu_dvr_success_rate", sla_sub.get("gateway_sla_pct", 100.0)))
+            rec_sr = float(sla_sub.get("dvr_sla_pct", 100.0))
             d_entry = dvr_report_service._live_gateways.get(dev_id, {})
             d_item = d_entry.get("report_item") or {}
             cam_tot = d_item.get("kamera_total", 0)
             cam_on = d_item.get("kamera_online", 0)
             cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
             dvr_sla = round(min(100.0, (cpu_dvr_sr + cam_sr + rec_sr) / 3.0), 1)
-            dvr_dur = str(sla.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
+            dvr_dur = str(sla_sub.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
 
-            # 3. Network / Cellular Uptime (Persis kolom UPTIME di Report Cellular: (CPU-Modem + Network) / 2)
-            cpu_modem_sr = float(sla.get("gateway_sla_pct", 100.0))
-            net_conn_sr = float(sla.get("cellular_sla_pct", 100.0))
+            # Pillar 3: Network / Cellular Uptime (matches Report Cellular 100%: (CPU-Modem + Network) / 2)
+            cpu_modem_sr = float(sla_sub.get("gateway_sla_pct", 100.0))
+            net_conn_sr = float(sla_sub.get("cellular_sla_pct", 100.0))
             cel_sla = round((cpu_modem_sr + net_conn_sr) / 2.0, 1)
-            cel_dur = str(sla.get("cellular_uptime_str") or "0m")
+            cel_dur = str(sla_sub.get("cellular_uptime_str") or "0m")
 
-            # Composite overall SLA % = average of Smartbox, DVR, Cellular
+            # Composite Overall SLA % = average of Device, DVR, Network
             sla_uptime = round((gw_sla + cel_sla + dvr_sla) / 3.0, 2)
             sla_fail_rate = round(max(0.0, 100.0 - sla_uptime), 2)
 
-            # REAL-TIME / CURRENT STATUS (Data status saat ini, bukan akumulasi per bulan)
+            # REAL-TIME / CURRENT STATUS — Strictly independent per scope:
+            # 1. Device Status: Online / Offline (15-minute heartbeat freshness)
             live_health = system_health_service._live_gateways.get(dev_id, {})
-            live_dvr = dvr_service._live_gateways.get(dev_id, {})
-            live_cel = cellular_service._live_gateways.get(dev_id, {})
-
-            # 1. Real-time Smartbox Status
             sb_live_status = (
                 live_health.get("table_item", {}).get("status")
                 or live_health.get("status")
                 or "Offline"
             )
-            is_sb_online = (sb_live_status == "Online")
+            smartbox_status = "Online" if sb_live_status == "Online" else "Offline"
 
-            # 2. Status Cascade Rule:
-            # Jika Smartbox Offline -> DVR & Network otomatis Offline
-            if not is_sb_online:
-                smartbox_status = "Offline"
-                dvr_status = "Offline"
-                network_status = "Offline"
-            else:
-                smartbox_status = "Online"
-
-                # Real-time DVR Status saat Smartbox Online
-                dvr_live_stat = (
-                    live_dvr.get("table_item", {}).get("status")
-                    or live_dvr.get("status")
-                    or "Offline"
-                )
-                rec_stat = (
-                    live_dvr.get("table_item", {}).get("recording_status")
-                    or live_dvr.get("health", {}).get("recording_status")
-                    or ""
-                ).lower()
-                is_dvr_working = (dvr_live_stat == "Online")
-                if "no video" in rec_stat and ("0/" in rec_stat or "offline" in rec_stat):
-                    is_dvr_working = False
-                dvr_status = "Online" if is_dvr_working else "Offline"
-
-                # Real-time Network / Cellular Status saat Smartbox Online
-                cel_live_stat = (
-                    live_cel.get("item", {}).get("status")
-                    or live_cel.get("status")
-                    or "Offline"
-                )
-                sim_stat = (
-                    live_cel.get("item", {}).get("sim_status")
-                    or live_cel.get("detail", {}).get("modem_health", {}).get("sim_status")
-                    or ""
-                ).lower()
-                is_net_working = (cel_live_stat == "Online")
-                if "tidak terdeteksi" in sim_stat or "error" in sim_stat or "removed" in sim_stat:
-                    is_net_working = False
-                network_status = "Online" if is_net_working else "Offline"
+            # 2. DVR & Cellular Status: Connected / Not Connected from each subsystem's own telemetry scope
+            # (completely independent of Device Online/Offline)
+            cpu_modem_up, network_up, cpu_dvr_up, _is_rec = sla_calculator_service.evaluate_record_status(live_pl)
+            dvr_status = "Connected" if cpu_dvr_up else "Not Connected"
+            network_status = "Connected" if (cpu_modem_up and network_up) else "Not Connected"
 
             # SLA Status filter check if applied (Unified 98.0% threshold)
             if sla_status:
@@ -314,14 +350,40 @@ class SLAReportService:
                 "cellular_sla_pct": cel_sla,
                 "dvr_sla_pct": dvr_sla,
                 "gateway_uptime_str": sb_dur,
-                "gateway_offline_str": str(sla.get("gateway_offline_str", "0m")),
+                "gateway_offline_str": str(sla_dev.get("gateway_offline_str", "0m")),
                 "cellular_uptime_str": cel_dur,
-                "cellular_offline_str": str(sla.get("cellular_offline_str", "0m")),
+                "cellular_offline_str": str(sla_sub.get("cellular_offline_str", "0m")),
                 "dvr_uptime_str": dvr_dur,
-                "dvr_offline_str": str(sla.get("dvr_offline_str", "0m")),
-                "events_count": len(sla.get("trouble_events", [])),
+                "dvr_offline_str": str(sla_sub.get("dvr_offline_str", "0m")),
+                "events_count": len(sla_dev.get("trouble_events", [])),
                 "last_update": item.get("last_update", "-"),
             })
+
+        # Server-side sorting across full filtered fleet
+        if sort_by and sort_by.strip():
+            sb = sort_by.strip().lower()
+            rev = str(sort_dir or "desc").lower() == "desc"
+
+            def _sla_sort_key(row: Dict[str, Any]):
+                if sb == "location":
+                    return str(row.get("location") or "").lower()
+                if sb in ("customer", "client"):
+                    return str(row.get("customer") or "").lower()
+                if sb in ("type", "tipe"):
+                    return str(row.get("type") or "").lower()
+                if sb == "smartbox_status":
+                    return 2 if row.get("smartbox_status") == "Online" else 0
+                if sb == "dvr_status":
+                    st = row.get("dvr_status")
+                    return 2 if st in ("Connected", "Online") else (1 if st == "-" else 0)
+                if sb == "network_status":
+                    st = row.get("network_status")
+                    return 2 if st in ("Connected", "Online") else (1 if st == "-" else 0)
+                if sb in ("smartbox_uptime_pct", "dvr_uptime_pct", "network_uptime_pct", "sla_uptime_pct", "sla_failure_rate_pct"):
+                    return float(row.get(sb) or 0.0)
+                return float(row.get("sla_uptime_pct") or 0.0)
+
+            all_sla_rows.sort(key=_sla_sort_key, reverse=rev)
 
         # Paginate after full-fleet SLA evaluation & filtering
         total_items = len(all_sla_rows)
@@ -368,77 +430,112 @@ class SLAReportService:
             cam_on += o_c
             cam_off += off_c
 
-        # 4. Total Storage (Total Capacity & Used TB)
+        # 4. Total Storage (Real NVR HDD Total Capacity & Used TB from dvr_service, zero fake 85% fallback)
         stor_tot_tb = 0.0
         stor_used_tb = 0.0
         for g in all_sla_rows:
             did = g["id"]
-            item_d = dvr_report_service._live_gateways.get(did, {}).get("report_item", {})
-            st_str = str(item_d.get("storage_kapasitas", "0"))
-            if "TB" in st_str:
-                try:
-                    cap = float(st_str.replace("TB", "").strip())
-                    stor_tot_tb += cap
-                    pct = float(item_d.get("storage_terpakai_pct", 85)) / 100.0
-                    stor_used_tb += (cap * pct)
-                except Exception:
-                    pass
+            rs = dvr_service._live_gateways.get(did, {}).get("detail", {}).get("recording_storage", {}) or {}
+            cap_tb = float(rs.get("total_tb") or 0.0)
+            usd_tb = float(rs.get("used_tb") or 0.0)
+            if cap_tb <= 0:
+                item_d = dvr_report_service._live_gateways.get(did, {}).get("report_item", {})
+                st_str = str(item_d.get("storage_kapasitas", "0"))
+                if "TB" in st_str:
+                    try:
+                        cap_tb = float(st_str.replace("TB", "").strip())
+                        raw_pct = item_d.get("storage_terpakai_pct")
+                        usd_tb = (cap_tb * float(raw_pct) / 100.0) if raw_pct is not None else 0.0
+                    except Exception:
+                        cap_tb = 0.0
+            if cap_tb > 0:
+                stor_tot_tb += cap_tb
+                stor_used_tb += min(cap_tb, max(0.0, usd_tb))
 
-        # 7 & 8. Incidents, MTTR, and MTBF from Database
+        # 7 & 8. Real Deduplicated Incidents, MTTR, and MTBF computed in-memory from preloaded_alerts (zero redundant SQL)
         tot_incidents = 0
         tot_downtime_minutes = 0.0
+        inactive_dev_count = 0
         obs_hours = 240.0
         try:
-            from app.core.database import SessionLocal
-            from app.models.base_models import GatewayIncidentAlert
-            from sqlalchemy import func
-            from datetime import datetime, timezone, timedelta
             start_dt, end_dt = sla_calculator_service._parse_date_range(req_dr)
-            if not start_dt:
-                WIB = timezone(timedelta(hours=7))
-                now_wib = datetime.now(timezone.utc).astimezone(WIB)
+            WIB = timezone(timedelta(hours=7))
+            now_wib = datetime.now(timezone.utc).astimezone(WIB)
+            if not start_dt or not end_dt:
                 start_dt = datetime(now_wib.year, now_wib.month, 1, 0, 0, 0, tzinfo=WIB)
                 end_dt = now_wib
-            s_utc = start_dt.astimezone(timezone.utc) if start_dt.tzinfo else (start_dt - timedelta(hours=7))
-            e_utc = end_dt.astimezone(timezone.utc) if end_dt.tzinfo else (end_dt - timedelta(hours=7))
+            else:
+                if start_dt.tzinfo is None:
+                    start_dt = start_dt.replace(tzinfo=WIB)
+                if end_dt.tzinfo is None:
+                    end_dt = end_dt.replace(tzinfo=WIB)
+                end_dt = min(end_dt, now_wib)
             obs_hours = max(1.0, (end_dt - start_dt).total_seconds() / 3600.0)
 
-            db = SessionLocal()
-            try:
-                base_q = db.query(GatewayIncidentAlert).filter(
-                    GatewayIncidentAlert.start_time >= s_utc,
-                    GatewayIncidentAlert.start_time <= e_utc,
-                )
-                if filtered_dev_ids:
-                    base_q = base_q.filter(GatewayIncidentAlert.device_id.in_(filtered_dev_ids))
-                elif len(filtered) == 0:
-                    base_q = base_q.filter(False)
+            # Lightweight 60s-cached count of inactive devices in Postgres
+            now_ts = time.time()
+            cached_ts, cached_inact = getattr(self, "_inactive_count_cache", (0.0, 0))
+            if (now_ts - cached_ts) < 60.0:
+                inactive_dev_count = cached_inact
+            else:
+                from app.core.database import SessionLocal
+                from app.models.gateway_models import Device
+                from sqlalchemy import func
+                db = SessionLocal()
+                try:
+                    inactive_dev_count = int(
+                        db.query(func.count(Device.id))
+                        .filter(Device.deleted_at.is_(None), Device.is_active.is_(False))
+                        .scalar()
+                        or 0
+                    )
+                    self._inactive_count_cache = (now_ts, inactive_dev_count)
+                finally:
+                    db.close()
 
-                tot_incidents = base_q.with_entities(func.count(GatewayIncidentAlert.id)).scalar() or 0
-                tot_downtime_minutes = base_q.with_entities(func.sum(GatewayIncidentAlert.duration_minutes)).scalar() or 0.0
-            finally:
-                db.close()
+            # Deduplicate Device Offline alerts (stored 3x across cpu_modem/cellular/cpu_dvr) in memory
+            seen_offline_keys = set()
+            for dev_id_key in filtered_dev_ids:
+                for al in preloaded_alerts.get(dev_id_key, []):
+                    if getattr(al, "deleted_at", None) is not None:
+                        continue
+                    d_low = str(getattr(al, "description", "") or "").lower()
+                    is_off = any(
+                        k in d_low
+                        for k in ("gateway offline", "device offline", "telemetry disconnected", "telemetry stopped")
+                    )
+                    if is_off:
+                        a_st = getattr(al, "start_time", None)
+                        off_key = (dev_id_key, a_st.strftime("%Y-%m-%d %H:%M") if a_st else "")
+                        if off_key in seen_offline_keys:
+                            continue
+                        seen_offline_keys.add(off_key)
+                    tot_incidents += 1
+                    tot_downtime_minutes += max(0.0, float(getattr(al, "duration_minutes", 0.0) or 0.0))
         except Exception as dbe:
-            logger.debug(f"Could not load incident alerts summary: {dbe}")
+            logger.warning(f"Could not compute incident alerts summary: {dbe}")
 
-        # MTTR (Mean Time To Repair) = Total Downtime / Total Incidents
+        # MTTR (Mean Time To Repair) = Total Downtime Minutes / Total Incidents
         mttr_min = round(tot_downtime_minutes / max(1, tot_incidents), 1) if tot_incidents > 0 else 0.0
-        if mttr_min >= 60.0:
-            mttr_formatted = f"{round(mttr_min / 60.0, 1)} jam"
+        mttr_int = int(round(mttr_min))
+        if mttr_int >= 60:
+            mttr_h, mttr_m = mttr_int // 60, mttr_int % 60
+            mttr_formatted = f"{mttr_h}h {mttr_m}m" if mttr_m else f"{mttr_h}h"
         else:
-            mttr_formatted = f"{int(round(mttr_min))} menit"
+            mttr_formatted = f"{mttr_int}m"
 
-        # MTBF (Mean Time Between Failures) = Total Uptime / Total Incidents
+        # MTBF (Mean Time Between Failures) = Total Fleet Uptime Hours / Total Incidents
         total_fleet_uptime_hours = max(0.0, (obs_hours * max(1, total_items)) - (tot_downtime_minutes / 60.0))
         mtbf_hrs = round(total_fleet_uptime_hours / max(1, tot_incidents), 1) if tot_incidents > 0 else round(obs_hours, 1)
         if mtbf_hrs >= 1.0:
-            mtbf_formatted = f"{int(round(mtbf_hrs))} jam"
+            mtbf_formatted = f"{mtbf_hrs:.1f}h" if mtbf_hrs < 10 else f"{int(round(mtbf_hrs))}h"
         else:
-            mtbf_formatted = f"{int(round(mtbf_hrs * 60))} menit"
+            mtbf_formatted = f"{int(round(mtbf_hrs * 60))}m"
 
         summary = {
             "total_gateways": total_items,
             "total_locations": tot_locations,
+            "inactive_devices_count": inactive_dev_count,
             "device_online_count": dev_online,
             "device_offline_count": dev_offline,
             "total_cameras": cam_tot,
@@ -477,6 +574,18 @@ class SLAReportService:
             for g in self._live_gateways.values()
             if g.get("customer") and g["customer"] != "-"
         }))
+
+        # Store in 60s cache (keep max 12 filter keys)
+        if not hasattr(self, "_report_cache"):
+            self._report_cache = {}
+        if len(self._report_cache) >= 12:
+            self._report_cache.clear()
+        self._report_cache[cache_key] = {
+            "ts": time.time(),
+            "rows": [dict(r) for r in all_sla_rows],
+            "summary": summary,
+            "client_options": client_options,
+        }
 
         return {
             "gateways": report_gateways,
@@ -517,97 +626,111 @@ class SLAReportService:
 
         req_period = date_range or get_default_period_str()
         dev_id = target_g.get("device_id", gateway_id) if target_g else gateway_id
-        location = target_g.get("location", f"Gateway {gateway_id}") if target_g else f"Gateway {gateway_id}"
+        location = target_g.get("location", f"Device {gateway_id}") if target_g else f"Device {gateway_id}"
         gw_type = target_g.get("type", "Hitam") if target_g else "Hitam"
         customer = target_g.get("customer", "-") if target_g else "-"
-        hw_model = target_g.get("hardware_model", "Dusun DSGW-10") if target_g else "Dusun DSGW-10"
+        hw_model = (target_g.get("hardware_model") if target_g else None) or "-"
 
-        # Calculate SLA details with alerts, live_payload fallback, and daily breakdown
+        # Calculate SLA details with 100% parity across all 3 reports
         live_pl = (
             (target_g.get("raw") if target_g else None)
             or health_report_service._live_gateways.get(dev_id, {}).get("raw_payload")
         )
-        sla = sla_calculator_service.calculate_device_sla(
+        sla_dev = sla_calculator_service.calculate_device_sla(
             dev_id,
             live_payload=live_pl,
             date_range_str=req_period,
-            skip_history_rows=False,
+            skip_history_rows=True,
+            exclude_device_offline=False,
+        )
+        sla_sub = sla_calculator_service.calculate_device_sla(
+            dev_id,
+            live_payload=live_pl,
+            date_range_str=req_period,
+            skip_history_rows=True,
+            exclude_device_offline=True,
         )
 
-        # 1. Fetch domain-specific uptime percentages (100% identical to get_report table metrics)
-        gw_sla = float(sla.get("gateway_sla_pct", 100.0))
-        sb_dur = str(sla.get("gateway_uptime_str") or "0m")
+        # 1. Domain-specific uptime percentages (100% identical to Report Health, Report DVR, Report Cellular)
+        gw_sla = float(sla_dev.get("gateway_sla_pct", 100.0))
+        sb_dur = str(sla_dev.get("gateway_uptime_str") or "0m")
 
-        cpu_dvr_sr = float(sla.get("cpu_dvr_success_rate", sla.get("gateway_sla_pct", 100.0)))
-        rec_sr = float(sla.get("dvr_sla_pct", 100.0))
+        cpu_dvr_sr = float(sla_sub.get("cpu_dvr_success_rate", sla_sub.get("gateway_sla_pct", 100.0)))
+        rec_sr = float(sla_sub.get("dvr_sla_pct", 100.0))
         d_entry = dvr_report_service._live_gateways.get(dev_id, {})
         d_item = d_entry.get("report_item") or {}
         cam_tot = d_item.get("kamera_total", 0)
         cam_on = d_item.get("kamera_online", 0)
         cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
         dvr_sla = round(min(100.0, (cpu_dvr_sr + cam_sr + rec_sr) / 3.0), 1)
-        dvr_dur = str(sla.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
+        dvr_dur = str(sla_sub.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
 
-        cpu_modem_sr = float(sla.get("gateway_sla_pct", 100.0))
-        net_conn_sr = float(sla.get("cellular_sla_pct", 100.0))
+        cpu_modem_sr = float(sla_sub.get("gateway_sla_pct", 100.0))
+        net_conn_sr = float(sla_sub.get("cellular_sla_pct", 100.0))
         cel_sla = round((cpu_modem_sr + net_conn_sr) / 2.0, 1)
-        cel_dur = str(sla.get("cellular_uptime_str") or "0m")
+        cel_dur = str(sla_sub.get("cellular_uptime_str") or "0m")
 
         sla_uptime = round((gw_sla + cel_sla + dvr_sla) / 3.0, 2)
         sla_failure = round(max(0.0, 100.0 - sla_uptime), 2)
         meets_sla = sla_uptime >= 98.0  # Threshold is 98%
 
-        # Real-time Cascade Status matching table
+        # Real-time Status — Strictly independent per scope matching table
         live_health = system_health_service._live_gateways.get(dev_id, {})
-        live_dvr = dvr_service._live_gateways.get(dev_id, {})
-        live_cel = cellular_service._live_gateways.get(dev_id, {})
-
         sb_live_status = (
             live_health.get("table_item", {}).get("status")
             or live_health.get("status")
             or "Offline"
         )
-        is_sb_online = (sb_live_status == "Online")
-        if not is_sb_online:
-            smartbox_status = "Offline"
-            dvr_status = "Offline"
-            network_status = "Offline"
-        else:
-            smartbox_status = "Online"
-            dvr_live_stat = (
-                live_dvr.get("table_item", {}).get("status")
-                or live_dvr.get("status")
-                or "Offline"
-            )
-            rec_stat = (
-                live_dvr.get("table_item", {}).get("recording_status")
-                or live_dvr.get("health", {}).get("recording_status")
-                or ""
-            ).lower()
-            is_dvr_working = (dvr_live_stat == "Online")
-            if "no video" in rec_stat and ("0/" in rec_stat or "offline" in rec_stat):
-                is_dvr_working = False
-            dvr_status = "Online" if is_dvr_working else "Offline"
+        smartbox_status = "Online" if sb_live_status == "Online" else "Offline"
 
-            cel_live_stat = (
-                live_cel.get("item", {}).get("status")
-                or live_cel.get("status")
-                or "Offline"
-            )
-            sim_stat = (
-                live_cel.get("item", {}).get("sim_status")
-                or live_cel.get("detail", {}).get("modem_health", {}).get("sim_status")
-                or ""
-            ).lower()
-            is_net_working = (cel_live_stat == "Online")
-            if "tidak terdeteksi" in sim_stat or "error" in sim_stat or "removed" in sim_stat:
-                is_net_working = False
-            network_status = "Online" if is_net_working else "Offline"
+        cpu_modem_up, network_up, cpu_dvr_up, _is_rec = sla_calculator_service.evaluate_record_status(live_pl)
+        dvr_status = "Connected" if cpu_dvr_up else "Not Connected"
+        network_status = "Connected" if (cpu_modem_up and network_up) else "Not Connected"
 
-        # Format trouble events
-        trouble_events = sla.get("trouble_events", [])
-        daily_breakdown = sla.get("daily_breakdown", [])
-        daily_summary = sla.get("daily_summary")
+        # Merge Daily Breakdown: Device (sla_dev) + DVR & Network (sla_sub)
+        bd_dev = sla_dev.get("daily_breakdown", []) or []
+        bd_sub_map = {str(r.get("date")): r for r in (sla_sub.get("daily_breakdown", []) or [])}
+        daily_breakdown = []
+        for r_dev in bd_dev:
+            row_m = dict(r_dev)
+            r_sub = bd_sub_map.get(str(r_dev.get("date")))
+            if r_sub:
+                for k_sub in (
+                    "cellular_uptime_min",
+                    "cellular_downtime_min",
+                    "cellular_success_rate",
+                    "cellular_sla_diff",
+                    "cellular_status_sla",
+                    "cpu_dvr_uptime_min",
+                    "cpu_dvr_downtime_min",
+                    "cpu_dvr_success_rate",
+                    "cpu_dvr_sla_diff",
+                    "cpu_dvr_status_sla",
+                    "rec_uptime_min",
+                    "rec_downtime_min",
+                    "rec_success_rate",
+                    "rec_sla_diff",
+                    "rec_status_sla",
+                ):
+                    if k_sub in r_sub:
+                        row_m[k_sub] = r_sub[k_sub]
+            daily_breakdown.append(row_m)
+
+        # Combine Trouble Events: Device System (from sla_dev) + DVR & Network (from sla_sub)
+        dev_sys_events = health_report_service._filter_system_events(sla_dev.get("trouble_events", []))
+        sub_events = []
+        for ev in (sla_sub.get("trouble_events", []) or []):
+            ev_c = dict(ev)
+            for fk in ("title", "description", "cause", "reason"):
+                if ev_c.get(fk):
+                    ev_c[fk] = health_report_service._normalize_device_wording(ev_c[fk])
+            sub_events.append(ev_c)
+        trouble_events = dev_sys_events + sub_events
+        trouble_events.sort(key=lambda x: float(x.get("epoch") or 0.0), reverse=True)
+        for idx_e, ev_e in enumerate(trouble_events, 1):
+            ev_e["no"] = idx_e
+
+        daily_summary = sla_dev.get("daily_summary")
 
         return {
             "id": dev_id,
@@ -618,7 +741,7 @@ class SLAReportService:
             "hardware_model": hw_model,
             "status": smartbox_status,
             "period": req_period,
-            "period_hours": sla.get("period_hours_str", "0h 00m"),
+            "period_hours": sla_dev.get("period_hours_str", "0h 00m"),
             "sla_target": 98.0,
             "sla_uptime_pct": sla_uptime,
             "sla_failure_rate_pct": sla_failure,
@@ -626,20 +749,26 @@ class SLAReportService:
             "smartbox_status": smartbox_status,
             "smartbox_uptime_pct": round(gw_sla, 1),
             "smartbox_uptime_duration": sb_dur,
-            "smartbox_offline_duration": sla.get("gateway_offline_str", "0m"),
+            "smartbox_offline_duration": sla_dev.get("gateway_offline_str", "0m"),
             "dvr_status": dvr_status,
             "dvr_uptime_pct": round(dvr_sla, 1),
             "dvr_uptime_duration": dvr_dur,
-            "dvr_offline_duration": sla.get("dvr_offline_str", "0m"),
+            "dvr_offline_duration": sla_sub.get("dvr_offline_str", "0m"),
             "network_status": network_status,
             "network_uptime_pct": round(cel_sla, 1),
             "network_uptime_duration": cel_dur,
-            "network_offline_duration": sla.get("cellular_offline_str", "0m"),
+            "network_offline_duration": sla_sub.get("cellular_offline_str", "0m"),
             "trouble_events": trouble_events,
             "daily_breakdown": daily_breakdown,
             "daily_summary": daily_summary,
-            "timeline_tracks": sla.get("timeline_tracks", []),
+            "timeline_tracks": sla_dev.get("timeline_tracks", []),
         }
+
+    def export_detail_pdf(self, gateway_id: str, date_range: Optional[str] = None) -> io.BytesIO:
+        """Export executive SLA Detail PDF for a single device."""
+        from app.utils.export.pdf_builder import build_sla_detail_pdf
+        detail = self.get_gateway_detail(gateway_id, date_range=date_range)
+        return build_sla_detail_pdf(detail, gateway_id, date_range=date_range)
 
     def export_excel(
         self,
@@ -740,7 +869,7 @@ class SLAReportService:
 
         ws.merge_cells("G4:H4")
         ws.merge_cells("G5:H5")
-        ws["G4"] = "SMARTBOX UPTIME"
+        ws["G4"] = "DEVICE UPTIME"
         ws["G5"] = f"=AVERAGE(F9:F{last_row})" if gateways else 1.0
         ws["G5"].number_format = '0.0%'
 
@@ -752,7 +881,7 @@ class SLAReportService:
 
         ws.merge_cells("K4:L4")
         ws.merge_cells("K5:L5")
-        ws["K4"] = "NETWORK UPTIME"
+        ws["K4"] = "CELLULAR UPTIME"
         ws["K5"] = f"=AVERAGE(J9:J{last_row})" if gateways else 1.0
         ws["K5"].number_format = '0.0%'
 
@@ -779,11 +908,11 @@ class SLAReportService:
             ws[f"{c1}5"].border = thin_border
             ws[f"{c2}5"].border = thin_border
 
-        # Level 1 Table Header Row 7
+        # Level 1 Table Header Row 7 (Location · Client · Type)
         ws["A7"] = "No"
         ws["B7"] = "Location"
-        ws["C7"] = "Type"
-        ws["D7"] = "Client"
+        ws["C7"] = "Client"
+        ws["D7"] = "Type"
         ws.merge_cells("A7:A8")
         ws.merge_cells("B7:B8")
         ws.merge_cells("C7:C8")
@@ -795,9 +924,9 @@ class SLAReportService:
             c.fill = hdr_base_fill
             c.alignment = Alignment(horizontal="center", vertical="center")
 
-        # Smartbox Group E-F
+        # Device Group E-F
         ws.merge_cells("E7:F7")
-        ws["E7"] = "Smartbox"
+        ws["E7"] = "Device"
         ws["E7"].font = Font(name="Segoe UI", size=10, bold=True, color="1E40AF")
         ws["E7"].fill = sb_fill
         ws["E7"].alignment = Alignment(horizontal="center")
@@ -809,9 +938,9 @@ class SLAReportService:
         ws["G7"].fill = dvr_fill
         ws["G7"].alignment = Alignment(horizontal="center")
 
-        # Network Group I-J
+        # Cellular Group I-J
         ws.merge_cells("I7:J7")
-        ws["I7"] = "Network"
+        ws["I7"] = "Cellular"
         ws["I7"].font = Font(name="Segoe UI", size=10, bold=True, color="6B21A8")
         ws["I7"].fill = net_fill
         ws["I7"].alignment = Alignment(horizontal="center")
@@ -840,20 +969,20 @@ class SLAReportService:
         for r_idx, g in enumerate(gateways, 9):
             ws.cell(row=r_idx, column=1, value=g.get("no", r_idx - 8)).alignment = Alignment(horizontal="center")
             ws.cell(row=r_idx, column=2, value=g.get("location")).alignment = Alignment(horizontal="left")
-            ws.cell(row=r_idx, column=3, value=g.get("type")).alignment = Alignment(horizontal="center")
-            ws.cell(row=r_idx, column=4, value=g.get("customer", "-")).alignment = Alignment(horizontal="center")
-            ws.cell(row=r_idx, column=5, value=g.get("smartbox_status", "Online")).alignment = Alignment(horizontal="center")
+            ws.cell(row=r_idx, column=3, value=g.get("customer", "-")).alignment = Alignment(horizontal="center")
+            ws.cell(row=r_idx, column=4, value=g.get("type")).alignment = Alignment(horizontal="center")
+            ws.cell(row=r_idx, column=5, value=g.get("smartbox_status", "Offline")).alignment = Alignment(horizontal="center")
             
             c_sb = ws.cell(row=r_idx, column=6, value=round(float(g.get("smartbox_uptime_pct", 100.0)) / 100.0, 3))
             c_sb.number_format = '0.0%'
             c_sb.alignment = Alignment(horizontal="right")
 
-            ws.cell(row=r_idx, column=7, value=g.get("dvr_status", "Working")).alignment = Alignment(horizontal="center")
+            ws.cell(row=r_idx, column=7, value=g.get("dvr_status", "Not Connected")).alignment = Alignment(horizontal="center")
             c_dvr = ws.cell(row=r_idx, column=8, value=round(float(g.get("dvr_uptime_pct", 100.0)) / 100.0, 3))
             c_dvr.number_format = '0.0%'
             c_dvr.alignment = Alignment(horizontal="right")
 
-            ws.cell(row=r_idx, column=9, value=g.get("network_status", "Working")).alignment = Alignment(horizontal="center")
+            ws.cell(row=r_idx, column=9, value=g.get("network_status", "Not Connected")).alignment = Alignment(horizontal="center")
             c_net = ws.cell(row=r_idx, column=10, value=round(float(g.get("network_uptime_pct", 100.0)) / 100.0, 3))
             c_net.number_format = '0.0%'
             c_net.alignment = Alignment(horizontal="right")

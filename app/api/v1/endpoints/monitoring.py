@@ -320,13 +320,16 @@ def reboot_dvr_gateway(gateway_id: str):
 
 @router.get("/reports/cellular", response_model=CellularReportResponse)
 def get_cellular_report(
-    search: Optional[str] = Query(None, description="Cari Gateway ID atau Lokasi"),
+    search: Optional[str] = Query(None, description="Cari Device ID atau Lokasi"),
     gateway_type: Optional[str] = Query(None, description="Filter tipe SmartBox"),
     provider: Optional[str] = Query(None, description="Filter provider SIM card"),
     location: Optional[str] = Query(None, description="Filter lokasi/kota"),
+    client: Optional[str] = Query(None, description="Filter client"),
     date_range: Optional[str] = Query(None, description="Filter rentang tanggal"),
     page: int = Query(1, ge=1, description="Nomor halaman"),
     page_size: int = Query(10, ge=1, le=100, description="Jumlah item per halaman"),
+    sort_by: Optional[str] = Query(None, description="Kolom sorting"),
+    sort_dir: Optional[str] = Query("desc", description="Arah sorting (asc/desc)"),
 ):
     """
     Historical Telemetry Report for Cellular Fleet (2,000 SmartBoxes):
@@ -338,9 +341,12 @@ def get_cellular_report(
         gateway_type=gateway_type,
         provider=provider,
         location=location,
+        client=client,
         date_range=date_range,
         page=page,
         page_size=page_size,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
     )
     return {
         "status": True,
@@ -351,11 +357,14 @@ def get_cellular_report(
 @router.get("/reports/cellular/export")
 @router.get("/reports/cellular/export-excel")
 def export_cellular_report_excel(
-    search: Optional[str] = Query(None, description="Cari Gateway ID atau Lokasi"),
+    search: Optional[str] = Query(None, description="Cari Device ID atau Lokasi"),
     gateway_type: Optional[str] = Query(None, description="Filter tipe SmartBox"),
     provider: Optional[str] = Query(None, description="Filter provider SIM card"),
     location: Optional[str] = Query(None, description="Filter lokasi/kota"),
+    client: Optional[str] = Query(None, description="Filter client"),
     date_range: Optional[str] = Query(None, description="Filter rentang tanggal"),
+    sort_by: Optional[str] = Query(None, description="Kolom sorting"),
+    sort_dir: Optional[str] = Query(None, description="Arah sorting: asc | desc"),
 ):
     """
     Exports fleet cellular telemetry data to professional Excel (.xlsx) file.
@@ -366,7 +375,10 @@ def export_cellular_report_excel(
             gateway_type=gateway_type,
             provider=provider,
             location=location,
+            client=client,
             date_range=date_range,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
         )
         from datetime import datetime
         date_str = datetime.now().strftime("%d%m%Y")
@@ -420,29 +432,55 @@ def get_cellular_report_gateway_detail(
     }
 
 
+@router.get("/reports/cellular/gateway/{gateway_id}/incident-evidence")
+def get_cellular_report_incident_evidence(
+    gateway_id: str,
+    start_time: str = Query(..., description="Incident start time (YYYY-MM-DD HH:MM:SS WIB)"),
+    end_time: Optional[str] = Query(None, description="Incident end time (YYYY-MM-DD HH:MM:SS WIB)"),
+):
+    """
+    Real telemetry snapshot & timestamped system logs around a specific cellular incident.
+    """
+    data = cellular_report_service.get_incident_evidence(
+        gateway_id=gateway_id,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    return {
+        "status": True,
+        "data": data,
+    }
+
+
 @router.get("/reports/dvr", response_model=DVRReportResponse)
 def get_dvr_report(
     search: Optional[str] = Query(None, description="Cari Gateway ID atau Lokasi"),
     gateway_type: Optional[str] = Query(None, description="Filter tipe SmartBox"),
     dvr_brand: Optional[str] = Query(None, description="Filter merek DVR/NVR"),
     location: Optional[str] = Query(None, description="Filter lokasi/kota"),
+    client: Optional[str] = Query(None, description="Filter client"),
     date_range: Optional[str] = Query(None, description="Filter rentang tanggal"),
     page: int = Query(1, ge=1, description="Nomor halaman"),
     page_size: int = Query(10, ge=1, le=100, description="Jumlah item per halaman"),
+    sort_by: Optional[str] = Query(None, description="Kolom sorting"),
+    sort_dir: Optional[str] = Query(None, description="Arah sorting: asc | desc"),
 ):
     """
     Historical Telemetry Report for DVR Fleet (2,000 SmartBoxes):
     - Multi-metric historical SLAs: CPU-DVR communication, Camera Channels,
-      Recording status, Storage utilization, and trouble incident events.
+      Recording status, and trouble incident events (excluding generic Device Offline).
     """
     report_data = dvr_report_service.get_report(
         search=search,
         gateway_type=gateway_type,
         dvr_brand=dvr_brand,
         location=location,
+        client=client,
         date_range=date_range,
         page=page,
         page_size=page_size,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
     )
     return {
         "status": True,
@@ -458,7 +496,10 @@ def export_dvr_report_excel(
     status: Optional[str] = Query(None, description="Filter status DVR/recording"),
     dvr_brand: Optional[str] = Query(None, description="Filter merek DVR/NVR"),
     location: Optional[str] = Query(None, description="Filter lokasi/kota"),
+    client: Optional[str] = Query(None, description="Filter client"),
     date_range: Optional[str] = Query(None, description="Filter rentang tanggal"),
+    sort_by: Optional[str] = Query(None, description="Kolom sorting"),
+    sort_dir: Optional[str] = Query(None, description="Arah sorting: asc | desc"),
 ):
     """
     Exports fleet DVR telemetry data to professional Excel (.xlsx) file.
@@ -470,7 +511,10 @@ def export_dvr_report_excel(
             status=status,
             dvr_brand=dvr_brand,
             location=location,
+            client=client,
             date_range=date_range,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
         )
         from datetime import datetime
         date_str = datetime.now().strftime("%d%m%Y")
@@ -524,30 +568,55 @@ def get_dvr_report_gateway_detail(
     }
 
 
-@router.get("/reports/health", response_model=HealthReportResponse)
-def get_health_report(
-    search: Optional[str] = Query(None, description="Cari Gateway ID atau Lokasi"),
-    gateway_type: Optional[str] = Query(None, description="Filter tipe SmartBox"),
-    location: Optional[str] = Query(None, description="Filter lokasi/kota"),
-    date_range: Optional[str] = Query(None, description="Filter rentang tanggal"),
-    page: int = Query(1, ge=1, description="Nomor halaman"),
-    page_size: int = Query(10, ge=1, le=100, description="Jumlah item per halaman"),
+@router.get("/reports/dvr/gateway/{gateway_id}/incident-evidence")
+def get_dvr_report_incident_evidence(
+    gateway_id: str,
+    start_time: str = Query(..., description="Incident start time (YYYY-MM-DD HH:MM:SS WIB)"),
+    end_time: Optional[str] = Query(None, description="Incident end time (YYYY-MM-DD HH:MM:SS WIB)"),
 ):
     """
-    Historical Telemetry Report for System Health (2,000 SmartBoxes):
-    - Multi-metric historical SLAs: CPU, RAM, SD Card usage, SD Card health/life,
-      System Temperature spikes, Uptime duration & percentage, Trouble events.
+    Real telemetry snapshot & timestamped NVR/DVR system logs around a specific DVR incident.
+    """
+    data = dvr_report_service.get_incident_evidence(
+        gateway_id=gateway_id,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    return {
+        "status": True,
+        "data": data,
+    }
+
+
+@router.get("/reports/health", response_model=HealthReportResponse)
+def get_health_report(
+    search: Optional[str] = Query(None, description="Search Device ID or Location"),
+    gateway_type: Optional[str] = Query(None, description="Filter SmartBox type"),
+    client: Optional[str] = Query(None, description="Filter by Client/Customer"),
+    location: Optional[str] = Query(None, description="Filter location/city"),
+    date_range: Optional[str] = Query(None, description="Filter date range"),
+    sort_by: Optional[str] = Query(None, description="Sort field"),
+    sort_dir: Optional[str] = Query("desc", description="Sort direction (asc|desc)"),
+    page: int = Query(1, ge=1, description="Page number"),
+    page_size: int = Query(10, ge=1, le=100, description="Items per page"),
+):
+    """
+    Historical Telemetry Report for System Health:
+    - Multi-metric historical SLAs: Device Uptime/Downtime, CPU, RAM, Storage usage & health,
+      System Temperature, and System Incident count.
     """
     try:
         report_data = health_report_service.get_report(
             search=search,
             gateway_type=gateway_type,
+            client=client,
             location=location,
             date_range=date_range,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
             page=page,
             page_size=page_size,
         )
-        # Test validation explicitly
         validated = HealthReportResponse(status=True, data=report_data)
         return validated
     except Exception as e:
@@ -565,10 +634,11 @@ def get_health_report(
 @router.get("/reports/health/export")
 @router.get("/reports/health/export-excel")
 def export_health_report_excel(
-    search: Optional[str] = Query(None, description="Cari Gateway ID atau Lokasi"),
-    gateway_type: Optional[str] = Query(None, description="Filter tipe SmartBox"),
-    location: Optional[str] = Query(None, description="Filter lokasi/kota"),
-    date_range: Optional[str] = Query(None, description="Filter rentang tanggal"),
+    search: Optional[str] = Query(None, description="Search Device ID or Location"),
+    gateway_type: Optional[str] = Query(None, description="Filter SmartBox type"),
+    client: Optional[str] = Query(None, description="Filter by Client/Customer"),
+    location: Optional[str] = Query(None, description="Filter location/city"),
+    date_range: Optional[str] = Query(None, description="Filter date range"),
 ):
     """
     Exports fleet System Health telemetry data to professional Excel (.xlsx) file.
@@ -577,6 +647,7 @@ def export_health_report_excel(
         excel_stream = health_report_service.export_excel(
             search=search,
             gateway_type=gateway_type,
+            client=client,
             location=location,
             date_range=date_range,
         )
@@ -620,10 +691,10 @@ def export_health_detail_pdf(
 @router.get("/reports/health/gateway/{gateway_id}/detail", response_model=HealthReportGatewayDetailResponse)
 def get_health_report_gateway_detail(
     gateway_id: str,
-    date_range: Optional[str] = Query(None, description="Filter rentang tanggal"),
+    date_range: Optional[str] = Query(None, description="Filter date range"),
 ):
     """
-    Detailed performance telemetry for a specific gateway in System Health Report.
+    Detailed performance telemetry for a specific device in System Health Report.
     """
     detail_data = health_report_service.get_gateway_detail(gateway_id=gateway_id, date_range=date_range)
     return {
@@ -632,19 +703,38 @@ def get_health_report_gateway_detail(
     }
 
 
+@router.get("/reports/health/gateway/{gateway_id}/incident-evidence")
+def get_health_report_incident_evidence(
+    gateway_id: str,
+    start_time: str = Query(..., description="Incident start time (YYYY-MM-DD HH:MM:SS WIB)"),
+    end_time: Optional[str] = Query(None, description="Incident end time (YYYY-MM-DD HH:MM:SS WIB)"),
+):
+    """
+    Real telemetry snapshot & timestamped Device/System logs around a specific Health incident.
+    """
+    data = health_report_service.get_incident_evidence(
+        gateway_id=gateway_id,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    return {"status": True, "data": data}
+
+
 # =========================================================================
 # REPORT SLA (COMPREHENSIVE FLEET SLA & AVAILABILITY)
 # =========================================================================
 
 @router.get("/reports/sla", response_model=SLAReportResponse)
 def get_sla_report(
-    search: Optional[str] = Query(None, description="Cari nama lokasi atau ID Gateway"),
-    type: Optional[str] = Query(None, description="Filter tipe SmartBox (SmartBox Hitam / SmartBox Putih)"),
-    sla_status: Optional[str] = Query(None, description="Filter status SLA (meet / breach)"),
-    date_range: Optional[str] = Query(None, description="Rentang tanggal (e.g. 2026-11-01 to 2026-11-10)"),
+    search: Optional[str] = Query(None, description="Search Location or Device ID"),
+    type: Optional[str] = Query(None, description="Filter SmartBox type"),
+    sla_status: Optional[str] = Query(None, description="Filter SLA status (meet / breach)"),
+    date_range: Optional[str] = Query(None, description="Date range"),
     client: Optional[str] = Query(None, description="Filter client / customer"),
-    page: int = Query(1, ge=1, description="Nomor halaman"),
-    page_size: int = Query(50, ge=1, le=5000, description="Jumlah data per halaman"),
+    sort_by: Optional[str] = Query(None, description="Sort column"),
+    sort_dir: Optional[str] = Query("desc", description="Sort direction (asc|desc)"),
+    page: int = Query(1, ge=1, description="Page number"),
+    page_size: int = Query(50, ge=1, le=5000, description="Items per page"),
 ):
     """
     Fleet-wide Service Level Agreement (SLA) & Availability performance report.
@@ -655,6 +745,8 @@ def get_sla_report(
         sla_status=sla_status,
         date_range=date_range,
         client=client,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
         page=page,
         page_size=page_size,
     )
@@ -694,6 +786,30 @@ def export_sla_report_excel(
     except Exception as e:
         logger.error(f"Error exporting SLA report to Excel: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to generate Excel export: {str(e)}")
+
+
+@router.get("/reports/sla/gateway/{gateway_id}/export-pdf")
+def export_sla_detail_pdf(
+    gateway_id: str,
+    date_range: Optional[str] = Query(None, description="Report active date range"),
+):
+    """
+    Export detailed SLA compliance report for a single device to PDF (.pdf).
+    """
+    try:
+        detail = sla_report_service.get_gateway_detail(gateway_id, date_range=date_range)
+        loc_clean = re.sub(r"[^\w\s-]", "", detail.get("location") or gateway_id).strip().replace(" ", "_")
+        safe_range = (date_range or "current").replace(" ", "_").replace("/", "-")
+        filename = f"SLA_Detail_{loc_clean}_{safe_range}.pdf"
+        pdf_stream = sla_report_service.export_detail_pdf(gateway_id=gateway_id, date_range=date_range)
+        return Response(
+            content=pdf_stream.getvalue(),
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except Exception as e:
+        logger.error(f"Error exporting SLA detail PDF for {gateway_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to generate SLA PDF export: {str(e)}")
 
 
 @router.get("/reports/sla/gateway/{gateway_id}/detail", response_model=SLAReportGatewayDetailResponse)

@@ -179,6 +179,7 @@ class CellularService:
                     live_payload=raw,
                     skip_history_rows=True,
                     preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                    exclude_device_offline=True,
                 )
                 cell_events_r = [
                     ev for ev in sla.get("trouble_events", [])
@@ -1411,6 +1412,7 @@ class CellularService:
                             live_payload=raw,
                             skip_history_rows=True,
                             preloaded_alerts=preloaded.get(dev_id, []),
+                            exclude_device_offline=True,
                         )
                         cell_events_r = [
                             ev for ev in sla.get("trouble_events", [])
@@ -1616,7 +1618,11 @@ class CellularService:
                 )
                 incident_alerts = (
                     db.query(GatewayIncidentAlert)
-                    .filter(GatewayIncidentAlert.device_id == target_uuid)
+                    .filter(
+                        GatewayIncidentAlert.device_id == target_uuid,
+                        GatewayIncidentAlert.deleted_at.is_(None),
+                        GatewayIncidentAlert.metric_type.in_(["cellular", "cpu_modem"]),
+                    )
                     .order_by(GatewayIncidentAlert.start_time.desc())
                     .limit(10)
                     .all()
@@ -1951,20 +1957,25 @@ class CellularService:
         # A. Trouble events calculated from GatewayIncidentAlert & SLA
         try:
             from app.services.sla_calculator_service import sla_calculator_service
-            sla = sla_calculator_service.calculate_device_sla(dev_id, live_payload=raw_payload)
+            sla = sla_calculator_service.calculate_device_sla(
+                dev_id,
+                live_payload=raw_payload,
+                exclude_device_offline=True,
+            )
             NON_CELLULAR = [
                 "kamera", "camera", "nvr", "dvr", "cctv", "rekaman", "recording",
                 "harddisk", "hdd", "disk /", "flash storage", "zigbee", "sensor",
                 "power", "voltage", "brownout", "undervoltage", "blackout",
                 "overheat", "cpu temp", "cpu high", "ram ", "memory",
                 "watchdog", "sudden shutdown", "agent down",
+                "device offline", "gateway offline", "telemetry disconnected", "telemetry stopped",
             ]
             for idx, ev in enumerate(sla.get("trouble_events", []), 1):
                 metric = (ev.get("metric") or "").lower()
                 cat = (ev.get("category") or "").lower()
                 desc = (ev.get("description") or ev.get("title") or "").lower()
                 
-                # STRICTLY EXCLUDE NON-CELLULAR COMPONENTS
+                # STRICTLY EXCLUDE NON-CELLULAR COMPONENTS (including Device Offline)
                 if any(bad in desc or bad in cat or bad in metric for bad in NON_CELLULAR):
                     continue
 
@@ -1980,7 +1991,6 @@ class CellularService:
                     or "seluler" in desc
                     or "modem" in desc
                     or "sim" in desc
-                    or ("offline" in desc and "camera" not in desc and "nvr" not in desc)
                 ):
                     raw_title = ev.get("title") or ev.get("description") or "Cellular Incident Alert"
                     raw_title = re.sub(r"\bGateway\b", "Device", raw_title)
@@ -2074,9 +2084,17 @@ class CellularService:
             or str(e.get("id", "")).startswith("evt-live-")
         ]
 
-        # 5. Ringkasan Insiden Terakhir untuk Dashboard
-        if incident_alerts:
-            latest_inc = incident_alerts[0]
+        # 5. Ringkasan Insiden Terakhir untuk Dashboard (Strictly Cellular scope — exclude Device Offline & DVR/NVR)
+        cellular_only_alerts = [
+            a for a in (incident_alerts or [])
+            if str(getattr(a, "metric_type", "") or "").lower() in ("cellular", "cpu_modem")
+            and not any(
+                k in str(getattr(a, "description", "") or "").lower()
+                for k in ("device offline", "gateway offline", "telemetry disconnected", "telemetry stopped", "nvr", "dvr", "camera", "kamera", "recording")
+            )
+        ]
+        if cellular_only_alerts:
+            latest_inc = cellular_only_alerts[0]
             inc_dt = (
                 latest_inc.start_time.replace(tzinfo=timezone.utc).astimezone(WIB)
                 if latest_inc.start_time.tzinfo is None
@@ -2092,15 +2110,6 @@ class CellularService:
             }
         elif detail.get("last_incident") and isinstance(detail["last_incident"], dict):
             pass  # preserve preset incident
-        elif is_offline:
-            detail["last_incident"] = {
-                "title": "Device Offline: Cellular Telemetry Disconnected",
-                "duration": dur_str,
-                "message": f"Device offline sejak {payload_wib_str} ({dur_str} lalu). Telemetri sinyal berhenti.",
-                "time_wib": payload_wib_str,
-                "status": "active",
-                "disconnect_hour": 4,
-            }
         elif is_cpu_down or is_sim_down:
             # Dynamically determine disconnect time from real events or payload
             disc_dt = dt_payload_wib

@@ -107,7 +107,7 @@ class SLACalculatorService:
         return t
 
     @staticmethod
-    def parse_system_log_line(line_str: str) -> Tuple[Optional[str], Optional[bool], Optional[bool], Optional[bool], Optional[bool], float, Dict[int, str]]:
+    def parse_system_log_line(line_str: str, selected_cameras: Optional[set] = None) -> Tuple[Optional[str], Optional[bool], Optional[bool], Optional[bool], Optional[bool], float, Dict[int, str]]:
         """
         Parses a single log line from recent_system_logs:
         Returns:
@@ -161,6 +161,10 @@ class SLACalculatorService:
         if rec_m:
             cams_str = rec_m.group(1)
             cam_matches = re.findall(r'CAMERA\s+(\d+)\s*:\s*([A-Za-z0-9_]+)', cams_str, re.IGNORECASE)
+            if selected_cameras:
+                filtered_matches = [(cid, cst) for cid, cst in cam_matches if str(int(cid)) in selected_cameras]
+                if filtered_matches:
+                    cam_matches = filtered_matches
             if cam_matches:
                 total_cams = len(cam_matches)
                 rec_cams = 0
@@ -957,6 +961,187 @@ class SLACalculatorService:
                         pass
         return rows_by_dev
 
+    @staticmethod
+    def _parse_nvr_alert_ts_wib(text: Optional[str]) -> Optional[datetime]:
+        """Parses NVR alert / latest_record_time timestamps (WITA->WIB or WIB) into WIB-aware datetime."""
+        s = str(text or "").strip()
+        if not s:
+            return None
+        # Format: '2026-12-08 12:32:00 WITA (11:32:00 WIB)'
+        m_wita = re.search(
+            r'(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+WITA\s*\((\d{2}:\d{2}:\d{2})\s+WIB\)',
+            s,
+            re.IGNORECASE,
+        )
+        if m_wita:
+            try:
+                wita_dt = datetime.strptime(
+                    f"{m_wita.group(1)} {m_wita.group(2)}", "%Y-%m-%d %H:%M:%S"
+                ).replace(tzinfo=timezone(timedelta(hours=8)))
+                return wita_dt.astimezone(WIB)
+            except Exception:
+                pass
+        # Format: '2026-12-08 12:32:00 WITA'
+        m_wita_only = re.search(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+WITA\b', s, re.IGNORECASE)
+        if m_wita_only:
+            try:
+                wita_dt = datetime.strptime(m_wita_only.group(1), "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone(timedelta(hours=8))
+                )
+                return wita_dt.astimezone(WIB)
+            except Exception:
+                pass
+        # Format: '2026-12-08 11:32:00' (WIB)
+        m_std = re.search(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})', s)
+        if m_std:
+            try:
+                return datetime.strptime(m_std.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB)
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _resolve_configured_cam_ids(live_payload: Optional[Dict[str, Any]]) -> set:
+        """Returns configured camera IDs as strings, filtering out unconfigured dummy NVR slots."""
+        if not live_payload or not isinstance(live_payload, dict):
+            return set()
+        dev_p = live_payload.get("property") or {}
+        if isinstance(dev_p, dict):
+            prop_c = dev_p.get("selected_cameras")
+            if prop_c and isinstance(prop_c, list) and len(prop_c) > 0:
+                return {str(x) for x in prop_c}
+            tot_c_cfg = dev_p.get("total_cameras")
+            if isinstance(tot_c_cfg, (int, float)) and int(tot_c_cfg) > 0:
+                return {str(i + 1) for i in range(int(tot_c_cfg))}
+        raw_c_list = (live_payload.get("nvr_surveillance") or {}).get("cameras", {}).get("camera_list", [])
+        if raw_c_list:
+            real_c = [
+                c for c in raw_c_list
+                if not (
+                    c.get("enabled") is False
+                    and (c.get("resolution") == "NO VIDEO" or c.get("resolution_raw") == "NO VIDEO")
+                )
+            ]
+            if real_c and len(real_c) < len(raw_c_list):
+                return {str(c.get("id")) for c in real_c if c.get("id") is not None}
+            return {str(c.get("id")) for c in raw_c_list if c.get("id") is not None}
+        return set()
+
+    def _extract_active_recording_stalls(
+        self,
+        live_payload: Optional[Dict[str, Any]],
+        now_wib: datetime,
+        fallback_start_dt: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Single Source of Truth for ongoing CCTV recording stalls / camera offline events
+        resolved from real NVR telemetry (`active_alerts` and `nvr_surveillance.recording.latest_record_time`)
+        instead of the rolling 3-minute `recent_system_logs` buffer.
+        """
+        if not live_payload or not isinstance(live_payload, dict):
+            return []
+
+        m_ok, net_ok, dvr_ok, is_rec_active = self.evaluate_record_status(live_payload)
+        if not dvr_ok:
+            return []
+
+        conf_cam_ids = self._resolve_configured_cam_ids(live_payload)
+        nvr = live_payload.get("nvr_surveillance") or {}
+        rec = nvr.get("recording") or {}
+
+        # Resolve NVR-level fallback stall start timestamp from latest_record_time / minutes_since_last_record
+        nvr_stall_dt: Optional[datetime] = None
+        if rec.get("is_stalled") or float(rec.get("minutes_since_last_record") or 0) > 0:
+            nvr_stall_dt = self._parse_nvr_alert_ts_wib(rec.get("latest_record_time"))
+            if not nvr_stall_dt and float(rec.get("minutes_since_last_record") or 0) > 0:
+                nvr_stall_dt = now_wib - timedelta(minutes=float(rec.get("minutes_since_last_record")))
+
+        alerts_obj = live_payload.get("active_alerts") or {}
+        alerts_all = alerts_obj.get("all") or alerts_obj.get("nvr") or []
+        stalls: List[Dict[str, Any]] = []
+        seen_titles = set()
+
+        for a in alerts_all:
+            if not isinstance(a, dict):
+                continue
+            code = str(a.get("code") or "").upper()
+            msg = str(a.get("message") or "")
+            comp = str(a.get("component") or "")
+
+            # Exclude HDD full (24/7 loop overwrite) & generic umbrella code when per-camera alerts exist
+            if "HDD_FULL" in code or "STORAGE" in code:
+                continue
+            if "CAMERA_RECORDING_STALLED" not in code and "CAMERA_OFFLINE" not in code:
+                continue
+
+            cam_m = re.search(r'\b(?:kamera|camera|ch|channel)\s*#?\s*0*(\d+)\b', f"{comp} {msg}", re.IGNORECASE)
+            cam_id_str = cam_m.group(1) if cam_m else None
+            if conf_cam_ids and cam_id_str and cam_id_str not in conf_cam_ids:
+                continue
+
+            a_dt = (
+                self._parse_nvr_alert_ts_wib(msg)
+                or nvr_stall_dt
+                or fallback_start_dt
+                or (now_wib - timedelta(minutes=1))
+            )
+            if a_dt > now_wib:
+                a_dt = now_wib
+
+            dur_sec = max(60.0, (now_wib - a_dt).total_seconds())
+            dur_m = max(1, int(round(dur_sec / 60.0)))
+            dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
+
+            comp_en = re.sub(r"\bKamera\b", "Camera", comp, flags=re.IGNORECASE).strip() or (f"Camera #{cam_id_str}" if cam_id_str else "Camera")
+            if "CAMERA_RECORDING_STALLED" in code:
+                a_title = f"{comp_en} Video Recording Stalled"
+                a_desc = f"{comp_en} video stream is not writing to NVR storage."
+            else:
+                a_title = f"{comp_en} Signal Loss / No Video"
+                a_desc = f"{comp_en} reported no video signal on NVR channel."
+
+            if a_title in seen_titles:
+                continue
+            seen_titles.add(a_title)
+            stalls.append({
+                "cam_id": cam_id_str,
+                "start_dt": a_dt,
+                "duration_minutes": float(dur_m),
+                "duration": dur_str,
+                "title": a_title,
+                "description": a_desc,
+                "code": code,
+            })
+
+        # Fallback: if NVR is connected & not recording (or stalled) with no per-camera active alerts
+        if not stalls and (not is_rec_active or rec.get("is_stalled")):
+            rec_stop_s = nvr_stall_dt or fallback_start_dt or (now_wib - timedelta(minutes=30))
+            if rec_stop_s > now_wib:
+                rec_stop_s = now_wib
+            dur_sec = max(60.0, (now_wib - rec_stop_s).total_seconds())
+            dur_m = max(1, int(round(dur_sec / 60.0)))
+            dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
+            tot_configured = len(conf_cam_ids) if conf_cam_ids else 2
+            stalls.append({
+                "cam_id": None,
+                "start_dt": rec_stop_s,
+                "duration_minutes": float(dur_m),
+                "duration": dur_str,
+                "title": f"CCTV Video Recording Stopped (0/{tot_configured} Channels Writing to HDD)",
+                "description": "Communication between CPU and NVR is established, but CCTV video recording is inactive. No camera video stream is currently being written to storage.",
+                "code": "NVR_RECORDING_STOPPED",
+            })
+
+        return stalls
+
+    @staticmethod
+    def _is_generic_offline_alert(text: Optional[str]) -> bool:
+        """True if an alert/event represents generic Gateway/Device Offline or Power Brownout rather than a specific Cellular/Modem fault."""
+        low = str(text or "").lower()
+        if any(k in low for k in ("modem-cpu", "usb", "serial", "sim", "no internet", "csq", "carrier", "cellular network")):
+            return False
+        return any(k in low for k in ("gateway offline", "device offline", "telemetry disconnected", "telemetry stopped", "voltage drop", "brownout"))
+
     def calculate_device_sla(
         self,
         device_id: str,
@@ -966,6 +1151,7 @@ class SLACalculatorService:
         skip_history_rows: bool = False,
         preloaded_alerts: Optional[List[GatewayIncidentAlert]] = None,
         preloaded_rows: Optional[List[GatewayTelemetryHistory]] = None,
+        exclude_device_offline: bool = False,
     ) -> Dict[str, Any]:
         if not date_range_str and date_range:
             date_range_str = date_range
@@ -973,7 +1159,7 @@ class SLACalculatorService:
         # 1. Fast in-memory cache check (45s TTL)
         import time as _time
         now_ts = _time.time()
-        cache_key = f"{device_id}_{date_range_str or ''}"
+        cache_key = f"{device_id}_{date_range_str or ''}{'_cellonly' if exclude_device_offline else ''}"
         if hasattr(self, "_sla_mem_cache") and cache_key in self._sla_mem_cache:
             entry_ts, cached_val = self._sla_mem_cache[cache_key]
             if (now_ts - entry_ts) < 45.0:
@@ -1072,6 +1258,12 @@ class SLACalculatorService:
                         db.close()
                     except Exception:
                         pass
+
+        if exclude_device_offline and alerts:
+            alerts = [
+                a for a in alerts
+                if not self._is_generic_offline_alert(getattr(a, "description", ""))
+            ]
 
         kernel_uptime_sec = 0
         if live_payload:
@@ -1313,42 +1505,119 @@ class SLACalculatorService:
                     except Exception:
                         pass
 
-            # Check for Ongoing Active Recording Outage if currently online but not recording
-            m_ok, net_ok, dvr_ok, is_rec_active = self.evaluate_record_status(live_payload)
-            if dvr_ok and not is_rec_active:
-                has_active_rec = any(ev.get("metric") == "recording" and ev.get("status") == "Active" for ev in trouble_events)
-                if not has_active_rec:
-                    now_wib = datetime.now(timezone.utc).astimezone(WIB)
-                    rec_stop_s = earliest_not_rec_dt or (now_wib - timedelta(minutes=30))
-                    dur_sec = max(60.0, (now_wib - rec_stop_s).total_seconds())
-                    dur_m = max(1, int(round(dur_sec / 60.0)))
-                    dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
-                    tot_configured = len(conf_cam_ids) if conf_cam_ids else 2
-                    rec_title = f"CCTV Video Recording Stopped (0/{tot_configured} Channels Writing to HDD)"
+            # Check for Historical & Ongoing Recording Outages from Single Source of Truth
+            # (stitched gateway_telemetry_history.nvr_recording == False spans + NVR active_alerts/latest_record_time)
+            now_wib_rec = datetime.now(timezone.utc).astimezone(WIB)
+            rec_hist_spans, active_rec_hist_start = self._get_recording_outage_spans(
+                device_id=device_id,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                live_payload=live_payload,
+                now_wib=now_wib_rec,
+            )
+            effective_fallback_start = active_rec_hist_start or earliest_not_rec_dt
+            active_rec_stalls = self._extract_active_recording_stalls(
+                live_payload=live_payload,
+                now_wib=now_wib_rec,
+                fallback_start_dt=effective_fallback_start,
+            )
+            earliest_active_stall_dt: Optional[datetime] = None
+            if active_rec_stalls:
+                earliest_active_stall_dt = min(st["start_dt"] for st in active_rec_stalls if st.get("start_dt"))
+                existing_active_rec_titles = {
+                    ev.get("title")
+                    for ev in trouble_events
+                    if ev.get("metric") == "recording" and ev.get("status") == "Active"
+                }
+                for st in active_rec_stalls:
+                    if st["title"] in existing_active_rec_titles:
+                        continue
+                    existing_active_rec_titles.add(st["title"])
+                    st_dt = st["start_dt"]
                     trouble_events.append({
                         "no": len(trouble_events) + 1,
-                        "start_time": rec_stop_s.strftime("%Y-%m-%d %H:%M:%S"),
-                        "end_time": "Ongoing",
-                        "duration": dur_str,
-                        "duration_minutes": float(dur_m),
+                        "start_time": st_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        "end_time": "Now (Ongoing)",
+                        "duration": st["duration"],
+                        "duration_minutes": st["duration_minutes"],
                         "category": "CCTV Recording",
                         "metric": "recording",
-                        "date_str": rec_stop_s.strftime("%Y-%m-%d"),
-                        "day_downtime_minutes": float(dur_m),
-                        "title": rec_title,
-                        "description": "Communication between CPU and NVR is established, but CCTV video recording is inactive. No camera video stream is currently being written to storage.",
-                        "cause": "Recording service stopped or writing to HDD halted (0 channels writing)",
-                        "reason": "Recording service stopped or writing to HDD halted (0 channels writing)",
+                        "date_str": st_dt.strftime("%Y-%m-%d"),
+                        "day_downtime_minutes": st["duration_minutes"],
+                        "title": st["title"],
+                        "description": st["description"],
+                        "cause": st["description"],
+                        "reason": st["description"],
                         "status": "Active",
                         "telemetry_history_id": None,
-                        "_raw_dt": rec_stop_s,
-                        "epoch": rec_stop_s.timestamp(),
+                        "_raw_dt": st_dt,
+                        "epoch": st_dt.timestamp(),
                     })
+
+            # Emit resolved historical recording outage spans (split per day so Daily Breakdown == Incident History 100%)
+            if rec_hist_spans:
+                # Build cpu_dvr alert windows so we don't duplicate NVR: OFFLINE windows as standalone recording incidents
+                dvr_alert_wins: List[Tuple[datetime, datetime]] = []
+                for a in (alerts or []):
+                    if a.metric == "cpu_dvr" and a.start_time:
+                        if exclude_device_offline and self._is_generic_offline_alert(a.description):
+                            continue
+                        a_s = a.start_time.astimezone(WIB) if a.start_time.tzinfo else a.start_time.replace(tzinfo=timezone.utc).astimezone(WIB)
+                        a_e = (a.end_time.astimezone(WIB) if a.end_time.tzinfo else a.end_time.replace(tzinfo=timezone.utc).astimezone(WIB)) if a.end_time else now_wib_rec
+                        if a_e > a_s:
+                            dvr_alert_wins.append((a_s, a_e))
+
+                for sp_s, sp_e, sp_is_active in rec_hist_spans:
+                    eff_e = sp_e
+                    if sp_is_active and earliest_active_stall_dt:
+                        # Active tail is already represented by active_rec_stalls; only emit earlier portion if > 15m
+                        if (earliest_active_stall_dt - sp_s).total_seconds() > 900:
+                            eff_e = earliest_active_stall_dt
+                        else:
+                            continue
+                    elif sp_is_active and active_rec_stalls:
+                        continue
+
+                    if eff_e <= sp_s:
+                        continue
+                    # Skip if fully covered by a cpu_dvr offline alert
+                    if any(a_s <= sp_s and a_e >= eff_e for a_s, a_e in dvr_alert_wins):
+                        continue
+
+                    cur_s = sp_s
+                    while cur_s < eff_e:
+                        next_midnight = datetime(cur_s.year, cur_s.month, cur_s.day, 23, 59, 59, tzinfo=WIB)
+                        next_day_start = datetime(cur_s.year, cur_s.month, cur_s.day, 0, 0, 0, tzinfo=WIB) + timedelta(days=1)
+                        cur_e = min(eff_e, next_day_start)
+                        disp_e = min(eff_e, next_midnight)
+                        dur_sec = max(60.0, (cur_e - cur_s).total_seconds())
+                        dur_m = max(1, int(round(dur_sec / 60.0)))
+                        dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
+                        trouble_events.append({
+                            "no": len(trouble_events) + 1,
+                            "start_time": cur_s.strftime("%Y-%m-%d %H:%M:%S"),
+                            "end_time": disp_e.strftime("%Y-%m-%d %H:%M:%S"),
+                            "duration": dur_str,
+                            "duration_minutes": float(dur_m),
+                            "category": "CCTV Recording",
+                            "metric": "recording",
+                            "date_str": cur_s.strftime("%Y-%m-%d"),
+                            "day_downtime_minutes": float(dur_m),
+                            "title": "CCTV Video Recording Stopped",
+                            "description": "CCTV video stream stopped writing to NVR hard drive.",
+                            "cause": "CCTV video stream stopped writing to NVR hard drive.",
+                            "reason": "CCTV video stream stopped writing to NVR hard drive.",
+                            "status": "Resolved",
+                            "telemetry_history_id": None,
+                            "_raw_dt": cur_s,
+                            "epoch": cur_s.timestamp(),
+                        })
+                        cur_s = next_day_start
 
         # If gateway has stopped sending telemetry (> GAP_THRESHOLD_SECONDS / 10m), ensure daily Active offline events exist
         now_wib_ev = datetime.now(timezone.utc).astimezone(WIB)
         last_seen_ev = self._resolve_last_seen_wib(live_payload=live_payload, rows=rows)
-        if last_seen_ev and (now_wib_ev - last_seen_ev).total_seconds() > GAP_THRESHOLD_SECONDS:
+        if not exclude_device_offline and last_seen_ev and (now_wib_ev - last_seen_ev).total_seconds() > GAP_THRESHOLD_SECONDS:
             p_start_wib = start_dt.replace(tzinfo=WIB) if (start_dt and start_dt.tzinfo is None) else (start_dt.astimezone(WIB) if start_dt else last_seen_ev)
             p_end_wib = end_dt.replace(tzinfo=WIB) if (end_dt and end_dt.tzinfo is None) else (end_dt.astimezone(WIB) if end_dt else now_wib_ev)
             gap_s = max(last_seen_ev, p_start_wib)
@@ -1396,7 +1665,7 @@ class SLACalculatorService:
                         })
                     cur_s = next_day_start
 
-        # Helper to deduplicate redundant 1m log snippets and sort chronologically descending
+        # Helper to deduplicate redundant 1m log snippets, merge overlapping/contiguous intervals per metric+date, and sort descending
         def _finalize_trouble_events(events_list):
             active_windows = [
                 (ev.get("metric"), ev.get("epoch"))
@@ -1405,12 +1674,70 @@ class SLACalculatorService:
             ]
             cleaned = []
             for ev in events_list:
+                if exclude_device_offline and self._is_generic_offline_alert(ev.get("title") or ev.get("description")):
+                    continue
                 if ev.get("status") == "Resolved" and ev.get("duration") == "1m":
                     ev_epoch = ev.get("epoch")
                     ev_metric = ev.get("metric")
                     if any(m == ev_metric and ev_epoch and ev_epoch >= act_epoch - 60.0 for m, act_epoch in active_windows):
                         continue
                 cleaned.append(ev)
+
+            # Merge overlapping / contiguous resolved intervals of the same (metric, date_str)
+            def _parse_ts(ts_str):
+                s_txt = str(ts_str or "").strip()
+                if len(s_txt) >= 19 and s_txt[4] == "-":
+                    try:
+                        return datetime.strptime(s_txt[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB)
+                    except Exception:
+                        return None
+                return None
+
+            grouped = {}
+            passthrough = []
+            for ev in cleaned:
+                s_dt = _parse_ts(ev.get("start_time"))
+                e_dt = _parse_ts(ev.get("end_time"))
+                if s_dt and e_dt and ev.get("status") != "Active":
+                    g_key = (ev.get("metric") or "", ev.get("date_str") or s_dt.strftime("%Y-%m-%d"))
+                    grouped.setdefault(g_key, []).append((s_dt, e_dt, ev))
+                else:
+                    passthrough.append(ev)
+
+            merged_events = list(passthrough)
+            for _g_key, items in grouped.items():
+                items.sort(key=lambda x: (x[0], x[1]))
+                cur_s, cur_e, cur_ev = items[0][0], items[0][1], dict(items[0][2])
+                for nxt_s, nxt_e, nxt_ev in items[1:]:
+                    if nxt_s <= cur_e:
+                        if nxt_e > cur_e:
+                            cur_e = nxt_e
+                        # Prefer richer description if available
+                        if not cur_ev.get("telemetry_history_id") and nxt_ev.get("telemetry_history_id"):
+                            cur_ev["telemetry_history_id"] = nxt_ev["telemetry_history_id"]
+                    else:
+                        dur_m = max(1, int(round((cur_e - cur_s).total_seconds() / 60.0)))
+                        dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
+                        cur_ev["start_time"] = cur_s.strftime("%Y-%m-%d %H:%M:%S")
+                        cur_ev["end_time"] = cur_e.strftime("%Y-%m-%d %H:%M:%S")
+                        cur_ev["duration"] = dur_str
+                        cur_ev["duration_minutes"] = float(dur_m)
+                        cur_ev["day_downtime_minutes"] = float(dur_m)
+                        cur_ev["epoch"] = cur_s.timestamp()
+                        cur_ev["_raw_dt"] = cur_s
+                        merged_events.append(cur_ev)
+                        cur_s, cur_e, cur_ev = nxt_s, nxt_e, dict(nxt_ev)
+
+                dur_m = max(1, int(round((cur_e - cur_s).total_seconds() / 60.0)))
+                dur_str = f"{dur_m // 60}h {dur_m % 60}m" if dur_m >= 60 and dur_m % 60 else (f"{dur_m // 60}h" if dur_m >= 60 else f"{dur_m}m")
+                cur_ev["start_time"] = cur_s.strftime("%Y-%m-%d %H:%M:%S")
+                cur_ev["end_time"] = cur_e.strftime("%Y-%m-%d %H:%M:%S")
+                cur_ev["duration"] = dur_str
+                cur_ev["duration_minutes"] = float(dur_m)
+                cur_ev["day_downtime_minutes"] = float(dur_m)
+                cur_ev["epoch"] = cur_s.timestamp()
+                cur_ev["_raw_dt"] = cur_s
+                merged_events.append(cur_ev)
 
             def _safe_sort_dt(item):
                 raw_dt = item.get("_raw_dt")
@@ -1420,11 +1747,11 @@ class SLACalculatorService:
                     return raw_dt.astimezone(timezone.utc)
                 return raw_dt.replace(tzinfo=timezone.utc)
 
-            cleaned.sort(key=_safe_sort_dt, reverse=True)
-            for idx, ev in enumerate(cleaned, 1):
+            merged_events.sort(key=_safe_sort_dt, reverse=True)
+            for idx, ev in enumerate(merged_events, 1):
                 ev["no"] = idx
                 ev.pop("_raw_dt", None)
-            return cleaned
+            return merged_events
 
         if not rows:
             trouble_events = _finalize_trouble_events(trouble_events)
@@ -1455,7 +1782,9 @@ class SLACalculatorService:
                 target_sla_pct=98.0,
                 live_payload=live_payload,
                 kernel_uptime_sec=kernel_uptime_sec,
-                first_seen_dt=self._get_device_first_seen_wib(device_id),
+                first_seen_dt=self._get_device_period_first_seen_wib(device_id, start_dt, end_dt),
+                exclude_device_offline=exclude_device_offline,
+                device_id=device_id,
             )
 
             if daily_summary and daily_summary.get("total_obs_min"):
@@ -1709,7 +2038,9 @@ class SLACalculatorService:
             target_sla_pct=98.0,
             live_payload=live_payload,
             kernel_uptime_sec=kernel_uptime_sec,
-            first_seen_dt=self._get_device_first_seen_wib(device_id),
+            first_seen_dt=self._get_device_period_first_seen_wib(device_id, start_dt, end_dt),
+            exclude_device_offline=exclude_device_offline,
+            device_id=device_id,
         )
 
         if daily_summary and daily_summary.get("total_obs_min"):
@@ -1817,6 +2148,59 @@ class SLACalculatorService:
             self._first_seen_cache_ts = now_ts
         return self._first_seen_cache.get(str(device_id))
 
+    def _get_device_period_first_seen_wib(
+        self,
+        device_id: str,
+        start_dt: Optional[datetime],
+        end_dt: Optional[datetime],
+    ) -> Optional[datetime]:
+        """Returns earliest recorded_at (WIB) in GatewayTelemetryHistory within [start_dt, end_dt] (5m cached)."""
+        if not start_dt or not end_dt:
+            return self._get_device_first_seen_wib(device_id)
+        import time as _time
+        now_ts = _time.time()
+        s_utc = start_dt.astimezone(timezone.utc).replace(tzinfo=None) if start_dt.tzinfo else (start_dt - timedelta(hours=7))
+        e_utc = end_dt.astimezone(timezone.utc).replace(tzinfo=None) if end_dt.tzinfo else (end_dt - timedelta(hours=7))
+        period_key = f"{s_utc.strftime('%Y-%m-%d')}|{e_utc.strftime('%Y-%m-%d')}"
+        if not hasattr(self, "_period_first_seen_cache"):
+            self._period_first_seen_cache: Dict[str, Tuple[float, Dict[str, datetime]]] = {}
+        cached_entry = self._period_first_seen_cache.get(period_key)
+        if not cached_entry or (now_ts - cached_entry[0]) >= 300.0:
+            new_map: Dict[str, datetime] = {}
+            db = None
+            try:
+                from sqlalchemy import func
+                from app.models.gateway_models import Device
+                db = SessionLocal()
+                rows = (
+                    db.query(Device.id, Device.name, func.min(GatewayTelemetryHistory.recorded_at))
+                    .join(GatewayTelemetryHistory, GatewayTelemetryHistory.device_id == Device.id)
+                    .filter(
+                        GatewayTelemetryHistory.deleted_at.is_(None),
+                        GatewayTelemetryHistory.recorded_at >= s_utc,
+                        GatewayTelemetryHistory.recorded_at <= e_utc,
+                    )
+                    .group_by(Device.id, Device.name)
+                    .all()
+                )
+                for d_uuid, d_name, min_rec in rows:
+                    if min_rec:
+                        dt_wib = min_rec.replace(tzinfo=timezone.utc).astimezone(WIB) if min_rec.tzinfo is None else min_rec.astimezone(WIB)
+                        new_map[str(d_uuid)] = dt_wib
+                        if d_name:
+                            new_map[d_name] = dt_wib
+            except Exception as e:
+                logger.debug(f"Could not preload period first_seen timestamps: {e}")
+            finally:
+                if db:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+            self._period_first_seen_cache[period_key] = (now_ts, new_map)
+            cached_entry = (now_ts, new_map)
+        return cached_entry[1].get(str(device_id)) or self._get_device_first_seen_wib(device_id)
+
     @staticmethod
     def _resolve_last_seen_wib(
         live_payload: Optional[Dict[str, Any]] = None,
@@ -1878,6 +2262,127 @@ class SLACalculatorService:
                 merged.append((cur_s, cur_e))
         return merged
 
+    def _get_recording_outage_spans(
+        self,
+        device_id: Optional[str],
+        start_dt: Optional[datetime],
+        end_dt: Optional[datetime],
+        live_payload: Optional[Dict[str, Any]] = None,
+        now_wib: Optional[datetime] = None,
+    ) -> Tuple[List[Tuple[datetime, datetime, bool]], Optional[datetime]]:
+        """
+        Single Source of Truth for historical + ongoing CCTV recording outages from
+        GatewayTelemetryHistory.nvr_recording == False (bulk-cached 60s across all devices).
+        Returns:
+            (spans: List[(start_wib, end_wib, is_active)], active_span_start_wib: Optional[datetime])
+        Never bridges gaps > 15m (respects exclude_device_offline) and skips NVR OFFLINE / NOT_INSTALLED rows.
+        """
+        if not device_id:
+            return [], None
+
+        import time as _time
+        now_wib = now_wib or datetime.now(timezone.utc).astimezone(WIB)
+        now_ts = _time.time()
+
+        if start_dt and end_dt:
+            s_utc = start_dt.astimezone(timezone.utc).replace(tzinfo=None) if start_dt.tzinfo else (start_dt - timedelta(hours=7))
+            e_utc = end_dt.astimezone(timezone.utc).replace(tzinfo=None) if end_dt.tzinfo else (end_dt - timedelta(hours=7))
+        else:
+            s_wib = now_wib.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            s_utc = s_wib.astimezone(timezone.utc).replace(tzinfo=None)
+            e_utc = now_wib.astimezone(timezone.utc).replace(tzinfo=None)
+
+        period_key = f"{s_utc.strftime('%Y-%m-%d')}|{e_utc.strftime('%Y-%m-%d')}"
+        if not hasattr(self, "_rec_outage_spans_cache"):
+            self._rec_outage_spans_cache: Dict[str, Tuple[float, Dict[str, List[Tuple[datetime, datetime]]]]] = {}
+
+        cached_entry = self._rec_outage_spans_cache.get(period_key)
+        if not cached_entry or (now_ts - cached_entry[0]) >= 60.0:
+            raw_by_dev: Dict[str, List[datetime]] = {}
+            db = None
+            try:
+                from app.models.gateway_models import Device
+                db = SessionLocal()
+                q_rows = (
+                    db.query(
+                        Device.id,
+                        Device.name,
+                        GatewayTelemetryHistory.recorded_at,
+                        GatewayTelemetryHistory.nvr_status,
+                    )
+                    .join(Device, Device.id == GatewayTelemetryHistory.device_id)
+                    .filter(
+                        GatewayTelemetryHistory.deleted_at.is_(None),
+                        GatewayTelemetryHistory.recorded_at >= s_utc,
+                        GatewayTelemetryHistory.recorded_at <= e_utc,
+                        GatewayTelemetryHistory.nvr_recording.is_(False),
+                    )
+                    .order_by(Device.name, GatewayTelemetryHistory.recorded_at.asc())
+                    .all()
+                )
+                skip_statuses = {"OFFLINE", "DISCONNECTED", "NOT_INSTALLED", "N/A", "DISABLED", "NONE", ""}
+                for d_uuid, d_name, rec_at, nvr_st in q_rows:
+                    if not rec_at:
+                        continue
+                    st_up = str(nvr_st or "").strip().upper()
+                    if st_up in skip_statuses:
+                        continue
+                    dt_wib = rec_at.replace(tzinfo=timezone.utc).astimezone(WIB) if rec_at.tzinfo is None else rec_at.astimezone(WIB)
+                    key_name = str(d_name or d_uuid)
+                    raw_by_dev.setdefault(key_name, []).append(dt_wib)
+                    if d_name and str(d_uuid) != key_name:
+                        raw_by_dev.setdefault(str(d_uuid), []).append(dt_wib)
+            except Exception as e:
+                logger.debug(f"Could not preload recording outage spans: {e}")
+            finally:
+                if db:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+
+            stitched_map: Dict[str, List[Tuple[datetime, datetime]]] = {}
+            for k_dev, ts_list in raw_by_dev.items():
+                if not ts_list:
+                    continue
+                ts_list.sort()
+                dev_spans: List[List[datetime]] = []
+                for dt_w in ts_list:
+                    if not dev_spans or (dt_w - dev_spans[-1][1]).total_seconds() > 900.0:
+                        dev_spans.append([dt_w, dt_w])
+                    else:
+                        dev_spans[-1][1] = dt_w
+                stitched_map[k_dev] = [
+                    (sp[0], sp[1] if sp[1] > sp[0] else (sp[0] + timedelta(minutes=1)))
+                    for sp in dev_spans
+                ]
+
+            self._rec_outage_spans_cache[period_key] = (now_ts, stitched_map)
+            cached_entry = self._rec_outage_spans_cache[period_key]
+
+        base_spans = cached_entry[1].get(str(device_id), [])
+        if not base_spans:
+            return [], None
+
+        is_currently_not_rec = False
+        if live_payload and isinstance(live_payload, dict):
+            _m, _n, dvr_ok, rec_ok = self.evaluate_record_status(live_payload)
+            if dvr_ok and not rec_ok:
+                is_currently_not_rec = True
+
+        result_spans: List[Tuple[datetime, datetime, bool]] = []
+        active_start: Optional[datetime] = None
+        last_idx = len(base_spans) - 1
+        for idx, (sp_s, sp_e) in enumerate(base_spans):
+            if idx == last_idx and is_currently_not_rec and (now_wib - sp_e).total_seconds() <= 900.0:
+                eff_e = max(sp_e, now_wib)
+                result_spans.append((sp_s, eff_e, True))
+                active_start = sp_s
+            else:
+                result_spans.append((sp_s, sp_e, False))
+
+        return result_spans, active_start
+
     def calculate_daily_breakdown(
         self,
         start_dt: Optional[datetime],
@@ -1888,6 +2393,8 @@ class SLACalculatorService:
         live_payload: Optional[Dict[str, Any]] = None,
         kernel_uptime_sec: int = 0,
         first_seen_dt: Optional[datetime] = None,
+        exclude_device_offline: bool = False,
+        device_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Menghasilkan rincian SLA harian (Day 1..Day N) dengan algoritma Daily Time-Slicing:
@@ -1917,7 +2424,7 @@ class SLACalculatorService:
         candidate_dts: List[datetime] = []
         if first_seen_dt:
             candidate_dts.append(first_seen_dt)
-        if kernel_uptime_sec and kernel_uptime_sec > 0:
+        elif not rows and not alerts and kernel_uptime_sec and kernel_uptime_sec > 0:
             boot_ref = last_seen_dt if last_seen_dt else now_wib
             candidate_dts.append(boot_ref - timedelta(seconds=kernel_uptime_sec))
 
@@ -1953,11 +2460,20 @@ class SLACalculatorService:
         if live_payload and live_payload.get("recent_system_logs"):
             all_log_sources.append(live_payload.get("recent_system_logs"))
 
+        selected_cam_set = None
+        if live_payload and isinstance(live_payload.get("property"), dict):
+            dev_p = live_payload.get("property") or {}
+            sc = dev_p.get("selected_cameras")
+            if sc and isinstance(sc, list) and len(sc) > 0:
+                selected_cam_set = {str(x) for x in sc}
+            elif isinstance(dev_p.get("total_cameras"), int) and dev_p["total_cameras"] > 0:
+                selected_cam_set = {str(i + 1) for i in range(dev_p["total_cameras"])}
+
         for logs in all_log_sources:
             if isinstance(logs, str):
                 logs = logs.strip().split("\n")
             for line in logs:
-                parsed = self.parse_system_log_line(str(line))
+                parsed = self.parse_system_log_line(str(line), selected_cameras=selected_cam_set)
                 ts_str, c_down, n_down, d_down, rec = parsed[:5]
                 rec_loss = parsed[5] if len(parsed) > 5 else (0.0 if rec else 1.0)
                 cam_statuses = parsed[6] if len(parsed) > 6 else {}
@@ -2026,12 +2542,37 @@ class SLACalculatorService:
                             cell_raw.append((s, e))
                         elif a.metric == "cpu_dvr":
                             dvr_raw.append((s, e))
+                            rec_raw.append((s, e))  # CPU-DVR disconnection directly cascades to CCTV recording downtime
                         elif a.metric == "recording":
                             rec_raw.append((s, e))
 
+        # Include historical + ongoing stitched recording outage spans from GatewayTelemetryHistory
+        # AND active recording stalls from live_payload (NVR active_alerts / latest_record_time)
+        # so Main Table, Detail Card, Daily Breakdown, Incident History, Excel, PDF, and /dvr share 100% identical numbers.
+        rec_hist_spans, active_rec_hist_start = self._get_recording_outage_spans(
+            device_id=device_id,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            live_payload=live_payload,
+            now_wib=now_wib,
+        )
+        for sp_s, sp_e, _is_act in rec_hist_spans:
+            if sp_e > sp_s:
+                rec_raw.append((sp_s, sp_e))
+
+        if live_payload:
+            for st in self._extract_active_recording_stalls(
+                live_payload=live_payload,
+                now_wib=now_wib,
+                fallback_start_dt=active_rec_hist_start,
+            ):
+                st_dt = st.get("start_dt")
+                if st_dt and now_wib > st_dt:
+                    rec_raw.append((st_dt, now_wib))
+
         # Provisional offline: if gateway stopped sending telemetry > 10 minutes, stop Uptime at last_seen_dt
         # and count [last_seen_dt, now_wib] as ongoing downtime across all subsystems until telemetry recovers.
-        if last_seen_dt and (now_wib - last_seen_dt).total_seconds() > GAP_THRESHOLD_SECONDS:
+        if not exclude_device_offline and last_seen_dt and (now_wib - last_seen_dt).total_seconds() > GAP_THRESHOLD_SECONDS:
             offline_span = (last_seen_dt, now_wib)
             cpu_raw.append(offline_span)
             cell_raw.append(offline_span)
@@ -2117,8 +2658,8 @@ class SLACalculatorService:
                                 extra_cell_sec += 60.0
                             if v[2] and not any(max(s, m_dt) < min(e, m_end) for s, e in dvr_merged):
                                 extra_dvr_sec += 60.0
-                            if v[3] > 0 and not any(max(s, m_dt) < min(e, m_end) for s, e in rec_merged):
-                                extra_rec_sec += 60.0 * float(v[3])
+                            # Recording downtime is authoritatively derived from rec_merged (stitched DB spans + active stalls + cpu_dvr);
+                            # do not add unbacked 30m recent_system_logs buffer minutes that have no matching incident.
                         except Exception:
                             pass
 
