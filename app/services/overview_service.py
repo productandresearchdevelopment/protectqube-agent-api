@@ -31,7 +31,20 @@ class OverviewService:
     DVR/camera faults, system hardware alerts), and historical incident alerts.
     """
 
+    def __init__(self):
+        self._overview_cache: Optional[tuple] = None  # (ts, data)
+        self._diag_cache: Dict[str, tuple] = {}       # category -> (ts, data)
+        self._cache_ttl: float = 15.0
+
+    def invalidate_cache(self) -> None:
+        self._overview_cache = None
+        self._diag_cache.clear()
+
     def get_overview(self, db=None) -> Dict[str, Any]:
+        now_cache_ts = time.time()
+        if self._overview_cache and (now_cache_ts - self._overview_cache[0]) < self._cache_ttl:
+            return self._overview_cache[1]
+
         from app.services.system_health_service import system_health_service, evaluate_hardware_health
         from app.services.cellular_service import cellular_service
         from app.services.dvr_service import dvr_service
@@ -639,7 +652,7 @@ class OverviewService:
             },
         ]
 
-        return {
+        result = {
             "fleet": {
                 "total_locations": len(unique_locations),
                 "total_clients": len([c for c in clients_list if c["name"] != "Unassigned"]),
@@ -752,6 +765,8 @@ class OverviewService:
             },
             "updated_at": datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB"),
         }
+        self._overview_cache = (time.time(), result)
+        return result
 
     def get_offline_diagnostics(self, category: str = "offline") -> Dict[str, Any]:
         """
@@ -762,6 +777,11 @@ class OverviewService:
         Supports category: offline | system_warning | system_critical | cellular_issue |
         dvr_not_recording | dvr_disconnected
         """
+        cat_key = (category or "offline").strip().lower()
+        cached_diag = self._diag_cache.get(cat_key)
+        if cached_diag and (time.time() - cached_diag[0]) < self._cache_ttl:
+            return cached_diag[1]
+
         from sqlalchemy import text
         from app.core.database import engine
         from app.services.system_health_service import system_health_service, evaluate_hardware_health
@@ -1198,12 +1218,14 @@ class OverviewService:
             cause_summary[entry["cause_label"]] = cause_summary.get(entry["cause_label"], 0) + 1
             devices_out.append(entry)
 
-        return {
+        diag_result = {
             "total_offline": len(devices_out),
             "cause_summary": cause_summary,
             "devices": devices_out,
             "updated_at": datetime.now(WIB).strftime("%d %b %Y, %H:%M:%S WIB"),
         }
+        self._diag_cache[cat_key] = (time.time(), diag_result)
+        return diag_result
 
 
 overview_service = OverviewService()

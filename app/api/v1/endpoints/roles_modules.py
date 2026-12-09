@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
+from sqlalchemy import or_, func
 from app.core.database import get_db
 from app.models.base_models import Role, RoleModule, Module, ModuleType, User
 from app.schemas.role_module import (
@@ -48,9 +48,19 @@ def get_roles(
         query = query.filter(or_(Role.name.ilike(term), Role.alias.ilike(term), Role.description.ilike(term)))
 
     roles = query.order_by(Role.created_at.asc()).all()
+    role_ids = [r.id for r in roles]
+    user_counts_map = {}
+    if role_ids:
+        cnt_rows = (
+            db.query(User.role_id, func.count(User.id))
+            .filter(User.role_id.in_(role_ids), User.deleted_at.is_(None))
+            .group_by(User.role_id)
+            .all()
+        )
+        user_counts_map = {str(r_id): int(cnt or 0) for r_id, cnt in cnt_rows}
     results = []
     for r in roles:
-        u_count = db.query(User).filter(User.role_id == r.id, User.deleted_at.is_(None)).count()
+        u_count = user_counts_map.get(str(r.id), 0)
         results.append({
             "id": r.id,
             "name": r.name,

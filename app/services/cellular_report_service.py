@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import logging
 import io
 import csv
@@ -419,63 +420,83 @@ class CellularReportService:
 
         req_dr = date_range or get_default_period_str()
         use_global_sort = bool(sort_by and str(sort_by).strip())
-        target_gateways = filtered if use_global_sort else filtered[start_idx:end_idx]
+        is_full_fleet = use_global_sort or (len(filtered) <= page_size)
+        fleet_cache_key = (
+            req_dr,
+            (search or "").strip().lower(),
+            (gateway_type or "").strip().lower(),
+            (provider or "").strip().lower(),
+            (location or "").strip().lower(),
+            (client or "").strip().lower(),
+        )
+        if not hasattr(self, "_fleet_cache"):
+            self._fleet_cache: Dict[Any, Any] = {}
+        now_c_ts = time.time()
+        cached_fleet = self._fleet_cache.get(fleet_cache_key)
+        if is_full_fleet and cached_fleet and (now_c_ts - cached_fleet["ts"]) < 60.0:
+            items_computed = [dict(x) for x in cached_fleet["items"]]
+        else:
+            target_gateways = filtered if is_full_fleet else filtered[start_idx:end_idx]
 
-        # 1. Batch preload alerts for target devices in ONE single SQL query
-        page_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["table_item"].get("id") for g in target_gateways]
-        preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(page_dev_ids, date_range_str=req_dr)
+            # 1. Batch preload alerts for target devices in ONE single SQL query
+            page_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["table_item"].get("id") for g in target_gateways]
+            preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(page_dev_ids, date_range_str=req_dr)
 
-        # 2. Calculate authentic SLA for target devices (fast in-memory, no N+1 history queries)
-        items_computed = []
-        for idx, g in enumerate(target_gateways, start=1 if use_global_sort else start_idx + 1):
-            item = dict(g["table_item"])
-            item["no"] = idx
-            dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
-            sla = sla_calculator_service.calculate_device_sla(
-                device_id=dev_id,
-                live_payload=g.get("raw_payload"),
-                date_range_str=req_dr,
-                skip_history_rows=True,
-                preloaded_alerts=preloaded_alerts.get(dev_id, []),
-                exclude_device_offline=True,
-            )
-            item["cpu_modem_uptime"] = sla["gateway_uptime_str"]
-            item["cpu_modem_offline"] = sla["gateway_offline_str"]
-            item["cpu_modem_success_rate"] = sla["gateway_sla_pct"]
-            item["network_uptime"] = sla["cellular_uptime_str"]
-            item["network_offline"] = sla["cellular_offline_str"]
-            item["network_success_rate"] = sla["cellular_sla_pct"]
-            cpu_sr = float(item["cpu_modem_success_rate"])
-            net_sr = float(item["network_success_rate"])
-            item["sla"] = round((cpu_sr + net_sr) / 2.0, 1)
-            cell_events_r = [ev for ev in sla.get("trouble_events", []) if ev.get("metric") in ["cpu_modem", "cellular"] or ev.get("category") in ["CPU - Modem", "Seluler / Network", "Cellular Network", "Cellular"]]
-            item["network_avg_rsrp"] = sla.get("avg_rsrp") if sla.get("avg_rsrp") is not None else item.get("network_avg_rsrp")
-            item["modem_temp"] = sla.get("avg_temp") if sla.get("avg_temp") is not None else item.get("modem_temp")
-            item["provider"] = self._normalize_provider(item.get("provider"))
-            item["trouble_events_count"] = len(cell_events_r)
-            try:
-                from app.services.cellular_service import cellular_service
-                if dev_id in cellular_service._live_gateways:
-                    c_item = cellular_service._live_gateways[dev_id].get("item", {})
-                    if c_item.get("cpu_modem") in ("Not Connected", "No Response"):
-                        item["modem"] = "Not Detected"
-                        item["cpu_modem"] = c_item.get("cpu_modem")
-                    if c_item.get("sim_status") in ("Not Detected", "No SIM"):
-                        item["sim_status"] = "Not Detected"
-                        item["provider"] = "No SIM"
-                        item["network_avg_rsrp"] = None
-            except Exception:
-                pass
-            try:
-                from app.services.sla_report_service import sla_report_service
-                s_cust = sla_report_service._live_gateways.get(dev_id, {}).get("customer")
-                if s_cust and s_cust != "-":
-                    item["customer"] = s_cust
-                elif not item.get("customer") or item.get("customer") == "-":
-                    item["customer"] = g.get("raw_payload", {}).get("customer") or "-"
-            except Exception:
-                pass
-            items_computed.append(item)
+            # 2. Calculate authentic SLA for target devices (fast in-memory, no N+1 history queries)
+            items_computed = []
+            for idx, g in enumerate(target_gateways, start=1 if is_full_fleet else start_idx + 1):
+                item = dict(g["table_item"])
+                item["no"] = idx
+                dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
+                sla = sla_calculator_service.calculate_device_sla(
+                    device_id=dev_id,
+                    live_payload=g.get("raw_payload"),
+                    date_range_str=req_dr,
+                    skip_history_rows=True,
+                    preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                    exclude_device_offline=True,
+                )
+                item["cpu_modem_uptime"] = sla["gateway_uptime_str"]
+                item["cpu_modem_offline"] = sla["gateway_offline_str"]
+                item["cpu_modem_success_rate"] = sla["gateway_sla_pct"]
+                item["network_uptime"] = sla["cellular_uptime_str"]
+                item["network_offline"] = sla["cellular_offline_str"]
+                item["network_success_rate"] = sla["cellular_sla_pct"]
+                cpu_sr = float(item["cpu_modem_success_rate"])
+                net_sr = float(item["network_success_rate"])
+                item["sla"] = round((cpu_sr + net_sr) / 2.0, 1)
+                cell_events_r = [ev for ev in sla.get("trouble_events", []) if ev.get("metric") in ["cpu_modem", "cellular"] or ev.get("category") in ["CPU - Modem", "Seluler / Network", "Cellular Network", "Cellular"]]
+                item["network_avg_rsrp"] = sla.get("avg_rsrp") if sla.get("avg_rsrp") is not None else item.get("network_avg_rsrp")
+                item["modem_temp"] = sla.get("avg_temp") if sla.get("avg_temp") is not None else item.get("modem_temp")
+                item["provider"] = self._normalize_provider(item.get("provider"))
+                item["trouble_events_count"] = len(cell_events_r)
+                try:
+                    from app.services.cellular_service import cellular_service
+                    if dev_id in cellular_service._live_gateways:
+                        c_item = cellular_service._live_gateways[dev_id].get("item", {})
+                        if c_item.get("cpu_modem") in ("Not Connected", "No Response"):
+                            item["modem"] = "Not Detected"
+                            item["cpu_modem"] = c_item.get("cpu_modem")
+                        if c_item.get("sim_status") in ("Not Detected", "No SIM"):
+                            item["sim_status"] = "Not Detected"
+                            item["provider"] = "No SIM"
+                            item["network_avg_rsrp"] = None
+                except Exception:
+                    pass
+                try:
+                    from app.services.sla_report_service import sla_report_service
+                    s_cust = sla_report_service._live_gateways.get(dev_id, {}).get("customer")
+                    if s_cust and s_cust != "-":
+                        item["customer"] = s_cust
+                    elif not item.get("customer") or item.get("customer") == "-":
+                        item["customer"] = g.get("raw_payload", {}).get("customer") or "-"
+                except Exception:
+                    pass
+                items_computed.append(item)
+            if is_full_fleet:
+                if len(self._fleet_cache) >= 12:
+                    self._fleet_cache.clear()
+                self._fleet_cache[fleet_cache_key] = {"ts": now_c_ts, "items": [dict(x) for x in items_computed]}
 
         if use_global_sort:
             is_desc = str(sort_dir or "desc").lower() == "desc"
@@ -620,12 +641,20 @@ class CellularReportService:
         return build_cellular_detail_pdf(detail, gateway_id, date_range=date_range)
 
     def get_gateway_detail(self, gateway_id: str, date_range: Optional[str] = None) -> Dict[str, Any]:
-        """Detailed performance telemetry for a specific gateway in Cellular Report"""
+        """Detailed performance telemetry for a specific gateway in Cellular Report (30s cached)"""
         from app.services.sla_calculator_service import sla_calculator_service
+
+        target_id_low = gateway_id.lower().strip()
+        det_key = (target_id_low, (date_range or "").strip())
+        now_ts = time.time()
+        if not hasattr(self, "_detail_cache"):
+            self._detail_cache: Dict[Any, Any] = {}
+        cached_det = self._detail_cache.get(det_key)
+        if cached_det and (now_ts - cached_det["ts"]) < 30.0:
+            return cached_det["data"]
 
         target_gdata = None
         target_gid = None
-        target_id_low = gateway_id.lower().strip()
         for gid, gdata in self._live_gateways.items():
             g_uuid = str(gdata.get("device_uuid") or gdata.get("detail_item", {}).get("device_uuid") or "").lower()
             if gid.lower() == target_id_low or (g_uuid and g_uuid == target_id_low) or target_id_low in gid.lower():
@@ -846,6 +875,9 @@ class CellularReportService:
             detail["trouble_events"] = cell_events_d
             detail["daily_breakdown"] = sla.get("daily_breakdown", [])
             detail["daily_summary"] = sla.get("daily_summary")
+            if len(self._detail_cache) > 100:
+                self._detail_cache.clear()
+            self._detail_cache[det_key] = {"ts": now_ts, "data": detail}
             return detail
 
         return {

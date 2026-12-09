@@ -1960,9 +1960,13 @@ class SystemHealthService:
         dt_payload_wib = datetime.fromtimestamp(payload_epoch, timezone.utc).astimezone(WIB)
         payload_wib_str = dt_payload_wib.strftime("%Y-%m-%d %H:%M:%S")
 
-        # 1. Trouble events calculated from SLA calculator for today
+        # 1. Trouble events calculated from SLA calculator for today (skip_history_rows=True for <50ms speed)
         try:
-            sla = sla_calculator_service.calculate_device_sla(dev_id, live_payload=raw_payload)
+            sla = sla_calculator_service.calculate_device_sla(
+                dev_id,
+                live_payload=raw_payload,
+                skip_history_rows=True,
+            )
             for idx, ev in enumerate(sla.get("trouble_events", []), 1):
                 ev_date = ev.get("date_str") or ""
                 ev_start = ev.get("start_time") or ""
@@ -2236,13 +2240,24 @@ class SystemHealthService:
         return detail
 
     def get_gateway_detail(self, gateway_id: str) -> Dict[str, Any]:
-        """Detailed telemetry for a specific gateway"""
+        """Detailed telemetry for a specific gateway (15s cached for instant UI clicks)"""
         self._sync_freshness()
         target_id_low = gateway_id.lower().strip()
+        now_ts = time.time()
+        if not hasattr(self, "_detail_cache"):
+            self._detail_cache: Dict[str, Any] = {}
+        cached = self._detail_cache.get(target_id_low)
+        if cached and (now_ts - cached["ts"]) < 15.0:
+            return cached["data"]
+
         for gid, gdata in self._live_gateways.items():
             g_uuid = str(gdata.get("device_uuid") or gdata.get("detail_item", {}).get("device_uuid") or "").lower()
             if gid.lower() == target_id_low or (g_uuid and g_uuid == target_id_low) or target_id_low in gid.lower():
-                return self._enrich_detail_with_history(gdata["detail_item"], gid, gdata.get("raw_payload"))
+                res = self._enrich_detail_with_history(gdata["detail_item"], gid, gdata.get("raw_payload"))
+                if len(self._detail_cache) > 100:
+                    self._detail_cache.clear()
+                self._detail_cache[target_id_low] = {"ts": now_ts, "data": res}
+                return res
 
         if self._live_gateways:
             first_gid, first_data = next(iter(self._live_gateways.items()))

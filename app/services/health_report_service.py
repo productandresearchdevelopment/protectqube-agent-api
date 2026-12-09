@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import logging
 import io
 import csv
@@ -454,14 +455,89 @@ class HealthReportService:
         start_idx = (page - 1) * page_size
         end_idx = min(start_idx + page_size, total_items)
 
-        # If server-side sorting is requested, compute metrics across filtered fleet before slicing
+        # If server-side sorting is requested or full fleet fits in page (e.g. Excel export), use 60s fleet cache
         need_full_sort = bool(sort_by and sort_by.strip())
-        target_gateways = filtered if need_full_sort else filtered[start_idx:end_idx]
+        is_full_fleet = need_full_sort or (len(filtered) <= page_size)
+        fleet_cache_key = (
+            req_dr_filter,
+            (search or "").strip().lower(),
+            (gateway_type or "").strip().lower(),
+            (client or "").strip().lower(),
+            (location or "").strip().lower(),
+        )
+        if not hasattr(self, "_fleet_cache"):
+            self._fleet_cache: Dict[Any, Any] = {}
+        now_c_ts = time.time()
+        cached_fleet = self._fleet_cache.get(fleet_cache_key)
+        if is_full_fleet and cached_fleet and (now_c_ts - cached_fleet["ts"]) < 60.0:
+            computed_items = [dict(x) for x in cached_fleet["items"]]
+        else:
+            target_gateways = filtered if is_full_fleet else filtered[start_idx:end_idx]
 
-        # Batch preload alerts and telemetry aggregates in 2 fast queries
-        target_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["report_item"].get("id") for g in target_gateways]
-        preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(target_dev_ids, date_range_str=req_dr_filter)
-        batch_telem = sla_calculator_service.get_fast_batch_telemetry_aggregates(target_dev_ids, date_range_str=req_dr_filter)
+            # Batch preload alerts and telemetry aggregates in 2 fast queries
+            target_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["report_item"].get("id") for g in target_gateways]
+            preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(target_dev_ids, date_range_str=req_dr_filter)
+            batch_telem = sla_calculator_service.get_fast_batch_telemetry_aggregates(target_dev_ids, date_range_str=req_dr_filter)
+
+            computed_items = []
+            for idx, g in enumerate(target_gateways, start=1):
+                item = dict(g["report_item"])
+                dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
+                sla = sla_calculator_service.calculate_device_sla(
+                    device_id=dev_id,
+                    live_payload=g.get("raw_payload"),
+                    date_range_str=req_dr_filter,
+                    skip_history_rows=True,
+                    preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                )
+                item["uptime_duration"] = sla.get("gateway_uptime_str", item.get("uptime_duration", "0m"))
+                item["downtime_duration"] = sla.get("gateway_offline_str", item.get("downtime_duration", "0m"))
+                item["uptime_pct"] = sla.get("gateway_sla_pct", item.get("uptime_pct", 100.0))
+                item["sla"] = item["uptime_pct"]
+
+                # Strictly count Device System incidents (100% parity with Detail Card events)
+                item["jumlah_event"] = len(self._filter_system_events(sla.get("trouble_events", [])))
+
+                fast_t = batch_telem.get(dev_id, {})
+                if fast_t:
+                    item["cpu_avg"] = fast_t.get("avg_cpu", item.get("cpu_avg"))
+                    item["cpu_max"] = fast_t.get("max_cpu", item.get("cpu_max"))
+                    item["ram_avg"] = fast_t.get("avg_ram", item.get("ram_avg"))
+                    item["ram_max"] = fast_t.get("max_ram", item.get("ram_max"))
+                    item["sd_avg"] = fast_t.get("avg_disk", item.get("sd_avg"))
+                    item["sd_max"] = fast_t.get("max_disk", item.get("sd_max"))
+                    item["temp_avg"] = fast_t.get("avg_temp", item.get("temp_avg"))
+                    item["temp_max"] = int(round(float(fast_t.get("max_temp")))) if fast_t.get("max_temp") is not None else item.get("temp_max")
+                else:
+                    if "cpu_avg" in sla:
+                        item["cpu_avg"] = sla["cpu_avg"]
+                    if "cpu_max" in sla:
+                        item["cpu_max"] = sla["cpu_max"]
+                    if "ram_avg" in sla:
+                        item["ram_avg"] = sla["ram_avg"]
+                    if "ram_max" in sla:
+                        item["ram_max"] = sla["ram_max"]
+                    if "sd_avg" in sla:
+                        item["sd_avg"] = sla["sd_avg"]
+                    if "sd_max" in sla:
+                        item["sd_max"] = sla["sd_max"]
+                    if "avg_temp" in sla and sla["avg_temp"] is not None:
+                        item["temp_avg"] = int(round(float(sla["avg_temp"])))
+                    if "max_temp" in sla and sla["max_temp"] is not None:
+                        item["temp_max"] = int(round(float(sla["max_temp"])))
+
+                if "cpu_gt_80_duration" in sla:
+                    item["cpu_gt_80_duration"] = sla["cpu_gt_80_duration"]
+                if "ram_gt_80_duration" in sla:
+                    item["ram_gt_80_duration"] = sla["ram_gt_80_duration"]
+                if "sd_gt_90_duration" in sla:
+                    item["sd_gt_90_duration"] = sla["sd_gt_90_duration"]
+                item["customer"] = _resolve_cust(g)
+                computed_items.append(item)
+            if is_full_fleet:
+                if len(self._fleet_cache) >= 12:
+                    self._fleet_cache.clear()
+                self._fleet_cache[fleet_cache_key] = {"ts": now_c_ts, "items": [dict(x) for x in computed_items]}
 
         def _parse_dur_min(d_str: str) -> float:
             if not d_str or d_str == "-":
@@ -469,62 +545,6 @@ class HealthReportService:
             hm = re.search(r"(\d+)\s*h", str(d_str))
             mm = re.search(r"(\d+)\s*m", str(d_str))
             return (int(hm.group(1)) * 60 if hm else 0) + (int(mm.group(1)) if mm else 0)
-
-        computed_items = []
-        for idx, g in enumerate(target_gateways, start=1):
-            item = dict(g["report_item"])
-            dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
-            sla = sla_calculator_service.calculate_device_sla(
-                device_id=dev_id,
-                live_payload=g.get("raw_payload"),
-                date_range_str=req_dr_filter,
-                skip_history_rows=True,
-                preloaded_alerts=preloaded_alerts.get(dev_id, []),
-            )
-            item["uptime_duration"] = sla.get("gateway_uptime_str", item.get("uptime_duration", "0m"))
-            item["downtime_duration"] = sla.get("gateway_offline_str", item.get("downtime_duration", "0m"))
-            item["uptime_pct"] = sla.get("gateway_sla_pct", item.get("uptime_pct", 100.0))
-            item["sla"] = item["uptime_pct"]
-
-            # Strictly count Device System incidents (100% parity with Detail Card events)
-            item["jumlah_event"] = len(self._filter_system_events(sla.get("trouble_events", [])))
-
-            fast_t = batch_telem.get(dev_id, {})
-            if fast_t:
-                item["cpu_avg"] = fast_t.get("avg_cpu", item.get("cpu_avg"))
-                item["cpu_max"] = fast_t.get("max_cpu", item.get("cpu_max"))
-                item["ram_avg"] = fast_t.get("avg_ram", item.get("ram_avg"))
-                item["ram_max"] = fast_t.get("max_ram", item.get("ram_max"))
-                item["sd_avg"] = fast_t.get("avg_disk", item.get("sd_avg"))
-                item["sd_max"] = fast_t.get("max_disk", item.get("sd_max"))
-                item["temp_avg"] = fast_t.get("avg_temp", item.get("temp_avg"))
-                item["temp_max"] = int(round(float(fast_t.get("max_temp")))) if fast_t.get("max_temp") is not None else item.get("temp_max")
-            else:
-                if "cpu_avg" in sla:
-                    item["cpu_avg"] = sla["cpu_avg"]
-                if "cpu_max" in sla:
-                    item["cpu_max"] = sla["cpu_max"]
-                if "ram_avg" in sla:
-                    item["ram_avg"] = sla["ram_avg"]
-                if "ram_max" in sla:
-                    item["ram_max"] = sla["ram_max"]
-                if "sd_avg" in sla:
-                    item["sd_avg"] = sla["sd_avg"]
-                if "sd_max" in sla:
-                    item["sd_max"] = sla["sd_max"]
-                if "avg_temp" in sla and sla["avg_temp"] is not None:
-                    item["temp_avg"] = int(round(float(sla["avg_temp"])))
-                if "max_temp" in sla and sla["max_temp"] is not None:
-                    item["temp_max"] = int(round(float(sla["max_temp"])))
-
-            if "cpu_gt_80_duration" in sla:
-                item["cpu_gt_80_duration"] = sla["cpu_gt_80_duration"]
-            if "ram_gt_80_duration" in sla:
-                item["ram_gt_80_duration"] = sla["ram_gt_80_duration"]
-            if "sd_gt_90_duration" in sla:
-                item["sd_gt_90_duration"] = sla["sd_gt_90_duration"]
-            item["customer"] = _resolve_cust(g)
-            computed_items.append(item)
 
         if need_full_sort:
             sb = sort_by.strip().lower()
@@ -685,6 +705,13 @@ class HealthReportService:
         target_gdata = None
         target_gid = None
         cleaned_id = gateway_id.strip().lower()
+        det_key = (cleaned_id, (date_range or "").strip())
+        now_ts = time.time()
+        if not hasattr(self, "_detail_cache"):
+            self._detail_cache: Dict[Any, Any] = {}
+        cached_det = self._detail_cache.get(det_key)
+        if cached_det and (now_ts - cached_det["ts"]) < 30.0:
+            return cached_det["data"]
 
         # 1. Match in live gateways
         for gid, data in self._live_gateways.items():
@@ -849,6 +876,9 @@ class HealthReportService:
             detail["status"] = real_st
             detail["is_offline"] = is_offline
             detail["is_last_known"] = is_offline
+            if len(self._detail_cache) > 100:
+                self._detail_cache.clear()
+            self._detail_cache[det_key] = {"ts": now_ts, "data": detail}
             return detail
 
         return {

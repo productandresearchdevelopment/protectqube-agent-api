@@ -931,41 +931,66 @@ def update_device(
                         svc._device_locations[dev_name] = dev_loc
                         svc._device_locations[dev_uuid_str] = dev_loc
 
-            # Find latest telemetry history in DB to hydrate into services
-            latest_hist = (
-                db.query(GatewayTelemetryHistory)
-                .filter(
-                    or_(
-                        GatewayTelemetryHistory.device_id == dev.id,
-                        GatewayTelemetryHistory.location == dev.name,
-                    )
-                )
-                .order_by(GatewayTelemetryHistory.recorded_at.desc())
-                .first()
-            )
+            # Fast in-memory raw_payload lookup first (avoids slow DB scan on every Save);
+            # only query Postgres (indexed by device_id) when re-activating a device not in memory.
+            base_raw = None
+            for svc in all_services:
+                if svc is not None and hasattr(svc, "_live_gateways"):
+                    g_mem = svc._live_gateways.get(dev_name) or svc._live_gateways.get(dev_uuid_str)
+                    if isinstance(g_mem, dict):
+                        rp = g_mem.get("raw_payload") or g_mem.get("raw")
+                        if isinstance(rp, dict) and rp:
+                            base_raw = dict(rp)
+                            break
 
-            base_raw = (
-                dict(latest_hist.raw_payload)
-                if (latest_hist and latest_hist.raw_payload)
-                else {
-                    "device_id": dev_name,
-                    "device_uuid": dev_uuid_str,
-                    "type": dev.hardware_model or "SmartBox Hitam",
-                    "location": dev_loc,
-                    "status": "Online",
-                }
-            )
+            if base_raw is None:
+                latest_hist = (
+                    db.query(GatewayTelemetryHistory.raw_payload)
+                    .filter(GatewayTelemetryHistory.device_id == dev.id)
+                    .order_by(GatewayTelemetryHistory.recorded_at.desc())
+                    .first()
+                )
+                base_raw = (
+                    dict(latest_hist[0])
+                    if (latest_hist and latest_hist[0])
+                    else {
+                        "device_id": dev_name,
+                        "device_uuid": dev_uuid_str,
+                        "type": dev.hardware_model or "SmartBox Hitam",
+                        "location": dev_loc,
+                        "status": "Online",
+                    }
+                )
             raw_p = _apply_meta_to_raw(base_raw)
 
             for svc in all_services:
                 if svc is not None and hasattr(svc, "update_from_telemetry"):
                     try:
-                        svc.update_from_telemetry(raw_p, save_cache=False)
+                        svc.update_from_telemetry(raw_p, compute_sla=False)
                     except TypeError:
                         try:
-                            svc.update_from_telemetry(raw_p)
-                        except Exception as te:
-                            logger.debug(f"Service hydration error: {te}")
+                            svc.update_from_telemetry(raw_p, save_cache=False)
+                        except TypeError:
+                            try:
+                                svc.update_from_telemetry(raw_p)
+                            except Exception as te:
+                                logger.debug(f"Service hydration error: {te}")
+
+        # Immediately invalidate service caches so edits (location, client, cameras, active/inactive) show up instantly
+        for svc in all_services:
+            if svc is None:
+                continue
+            for c_attr in ("_detail_cache", "_fleet_cache", "_report_cache"):
+                c_obj = getattr(svc, c_attr, None)
+                if isinstance(c_obj, dict):
+                    c_obj.clear()
+            if hasattr(svc, "_inactive_count_cache"):
+                svc._inactive_count_cache = (0.0, 0)
+        try:
+            from app.services.overview_service import overview_service
+            overview_service.invalidate_cache()
+        except Exception:
+            pass
     except Exception as e:
         logger.debug(f"Could not hot-update in-memory cache: {e}")
 

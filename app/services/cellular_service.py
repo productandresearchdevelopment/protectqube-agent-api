@@ -1604,7 +1604,8 @@ class CellularService:
                     pass
 
             if target_uuid:
-                # Lightweight column projection: skip 20KB+ raw_payload JSONB (~30x faster, identical metrics)
+                # Lightweight column projection + 14-day window (stays O(1) fast as production DB grows)
+                cutoff_14d = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=14)
                 rows = (
                     db.query(
                         GatewayTelemetryHistory.recorded_at,
@@ -1612,7 +1613,10 @@ class CellularService:
                         GatewayTelemetryHistory.signal_rsrp,
                         GatewayTelemetryHistory.signal_csq,
                     )
-                    .filter(GatewayTelemetryHistory.device_id == target_uuid)
+                    .filter(
+                        GatewayTelemetryHistory.device_id == target_uuid,
+                        GatewayTelemetryHistory.recorded_at >= cutoff_14d,
+                    )
                     .order_by(GatewayTelemetryHistory.recorded_at.asc())
                     .all()
                 )
@@ -1960,6 +1964,7 @@ class CellularService:
             sla = sla_calculator_service.calculate_device_sla(
                 dev_id,
                 live_payload=raw_payload,
+                skip_history_rows=True,
                 exclude_device_offline=True,
             )
             NON_CELLULAR = [
@@ -2549,13 +2554,24 @@ class CellularService:
         return detail
 
     def get_gateway_detail(self, gateway_id: str) -> Dict[str, Any]:
-        """Detailed telemetry for a specific gateway cellular connectivity"""
+        """Detailed telemetry for a specific gateway cellular connectivity (15s cached)"""
         self._sync_freshness()
         target_id_low = gateway_id.lower().strip()
+        now_ts = time.time()
+        if not hasattr(self, "_detail_cache"):
+            self._detail_cache: Dict[str, Any] = {}
+        cached = self._detail_cache.get(target_id_low)
+        if cached and (now_ts - cached["ts"]) < 15.0:
+            return cached["data"]
+
         for dev_id, data in self._live_gateways.items():
             g_uuid = str(data.get("device_uuid") or data.get("detail", {}).get("device_uuid") or "").lower()
             if dev_id.lower() == target_id_low or (g_uuid and g_uuid == target_id_low):
-                return self._enrich_detail_with_history(data["detail"], dev_id, data.get("raw"))
+                res = self._enrich_detail_with_history(data["detail"], dev_id, data.get("raw"))
+                if len(self._detail_cache) > 100:
+                    self._detail_cache.clear()
+                self._detail_cache[target_id_low] = {"ts": now_ts, "data": res}
+                return res
 
         # Look up directly in PostgreSQL database if not present in memory
         try:

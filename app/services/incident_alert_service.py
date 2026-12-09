@@ -3,8 +3,8 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional, Tuple
-from sqlalchemy.orm import Session
-from sqlalchemy import desc, func, cast, String
+from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import desc, func, cast, String, case
 from app.models.base_models import GatewayIncidentAlert, GatewayTelemetryHistory, Device
 
 logger = logging.getLogger(__name__)
@@ -1075,14 +1075,28 @@ class IncidentAlertService:
             )
 
         total_count = query.count()
-        rows = query.order_by(desc(GatewayIncidentAlert.start_time)).offset(offset).limit(limit).all()
+        rows = (
+            query.options(joinedload(GatewayIncidentAlert.device))
+            .order_by(desc(GatewayIncidentAlert.start_time))
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
 
+        # Single aggregated pass instead of 5 separate COUNT(*) queries
+        agg_row = db.query(
+            func.count(GatewayIncidentAlert.id),
+            func.sum(case((GatewayIncidentAlert.status == "ACTIVE", 1), else_=0)),
+            func.sum(case((GatewayIncidentAlert.metric == "cpu_modem", 1), else_=0)),
+            func.sum(case((GatewayIncidentAlert.metric == "cellular", 1), else_=0)),
+            func.sum(case((GatewayIncidentAlert.metric == "cpu_dvr", 1), else_=0)),
+        ).first()
         stats = {
-            "total_offline_incidents": db.query(GatewayIncidentAlert).count(),
-            "active_outages": db.query(GatewayIncidentAlert).filter(GatewayIncidentAlert.status == "ACTIVE").count(),
-            "cpu_modem_issues": db.query(GatewayIncidentAlert).filter(GatewayIncidentAlert.metric == "cpu_modem").count(),
-            "cellular_issues": db.query(GatewayIncidentAlert).filter(GatewayIncidentAlert.metric == "cellular").count(),
-            "cpu_dvr_issues": db.query(GatewayIncidentAlert).filter(GatewayIncidentAlert.metric == "cpu_dvr").count(),
+            "total_offline_incidents": int(agg_row[0] or 0) if agg_row else 0,
+            "active_outages": int(agg_row[1] or 0) if agg_row else 0,
+            "cpu_modem_issues": int(agg_row[2] or 0) if agg_row else 0,
+            "cellular_issues": int(agg_row[3] or 0) if agg_row else 0,
+            "cpu_dvr_issues": int(agg_row[4] or 0) if agg_row else 0,
         }
 
         items = []

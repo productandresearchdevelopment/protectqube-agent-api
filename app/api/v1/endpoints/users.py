@@ -2,7 +2,7 @@ import logging
 from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_
 from app.core.database import get_db
 from app.core.security import get_password_hash
@@ -42,7 +42,7 @@ def list_users(
             )
         )
 
-    users = query.order_by(User.created_at.desc()).all()
+    users = query.options(joinedload(User.role)).order_by(User.created_at.desc()).all()
     results = []
     for u in users:
         results.append({

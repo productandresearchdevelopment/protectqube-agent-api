@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import logging
 import io
 import csv
@@ -503,49 +504,69 @@ class DVRReportService:
             "sla",
         }
         use_sort = bool(sort_by and sort_by in valid_sort_cols)
-        target_slice = filtered if use_sort else filtered[start_idx:end_idx]
+        is_full_fleet = use_sort or (len(filtered) <= page_size)
+        fleet_cache_key = (
+            req_dr,
+            (search or "").strip().lower(),
+            (gateway_type or "").strip().lower(),
+            (dvr_brand or "").strip().lower(),
+            (location or "").strip().lower(),
+            (client or "").strip().lower(),
+        )
+        if not hasattr(self, "_fleet_cache"):
+            self._fleet_cache: Dict[Any, Any] = {}
+        now_c_ts = time.time()
+        cached_fleet = self._fleet_cache.get(fleet_cache_key)
+        if is_full_fleet and cached_fleet and (now_c_ts - cached_fleet["ts"]) < 60.0:
+            computed_items = [dict(x) for x in cached_fleet["items"]]
+        else:
+            target_slice = filtered if is_full_fleet else filtered[start_idx:end_idx]
 
-        # Batch preload alerts for target devices in ONE single SQL query
-        target_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["report_item"].get("id") for _, g, _ in target_slice]
-        preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(target_dev_ids, date_range_str=req_dr)
+            # Batch preload alerts for target devices in ONE single SQL query
+            target_dev_ids = [g.get("raw_payload", {}).get("device_id") or g["report_item"].get("id") for _, g, _ in target_slice]
+            preloaded_alerts = sla_calculator_service.preload_alerts_for_devices(target_dev_ids, date_range_str=req_dr)
 
-        # Calculate authentic DVR SLA (exclude_device_offline=True)
-        computed_items = []
-        for idx, (gid_k, g, resolved_cust) in enumerate(target_slice, start=1 if use_sort else start_idx + 1):
-            item = dict(g["report_item"])
-            item["no"] = idx
-            item["customer"] = resolved_cust or "-"
-            dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
-            sla = sla_calculator_service.calculate_device_sla(
-                device_id=dev_id,
-                live_payload=g.get("raw_payload"),
-                date_range_str=req_dr,
-                skip_history_rows=True,
-                preloaded_alerts=preloaded_alerts.get(dev_id, []),
-                exclude_device_offline=True,
-            )
-            cpu_sr = float(sla.get("cpu_dvr_success_rate", sla.get("gateway_sla_pct", 100.0)))
-            rec_sr = float(sla.get("dvr_sla_pct", 100.0))
-            cam_tot = item.get("kamera_total", 0)
-            cam_on = item.get("kamera_online", 0)
-            cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
-            combined_sla = round(min(100.0, (cpu_sr + cam_sr + rec_sr) / 3.0), 1)
+            # Calculate authentic DVR SLA (exclude_device_offline=True)
+            computed_items = []
+            for idx, (gid_k, g, resolved_cust) in enumerate(target_slice, start=1 if is_full_fleet else start_idx + 1):
+                item = dict(g["report_item"])
+                item["no"] = idx
+                item["customer"] = resolved_cust or "-"
+                dev_id = g.get("raw_payload", {}).get("device_id") or item["id"]
+                sla = sla_calculator_service.calculate_device_sla(
+                    device_id=dev_id,
+                    live_payload=g.get("raw_payload"),
+                    date_range_str=req_dr,
+                    skip_history_rows=True,
+                    preloaded_alerts=preloaded_alerts.get(dev_id, []),
+                    exclude_device_offline=True,
+                )
+                cpu_sr = float(sla.get("cpu_dvr_success_rate", sla.get("gateway_sla_pct", 100.0)))
+                rec_sr = float(sla.get("dvr_sla_pct", 100.0))
+                cam_tot = item.get("kamera_total", 0)
+                cam_on = item.get("kamera_online", 0)
+                cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
+                combined_sla = round(min(100.0, (cpu_sr + cam_sr + rec_sr) / 3.0), 1)
 
-            item["cpu_dvr_uptime"] = sla.get("cpu_dvr_uptime_str", sla.get("gateway_uptime_str", "0m"))
-            item["cpu_dvr_offline"] = sla.get("cpu_dvr_offline_str", sla.get("gateway_offline_str", "0m"))
-            item["cpu_dvr_success_rate"] = cpu_sr
-            item["kamera_success_rate"] = cam_sr
-            item["rec_uptime"] = sla.get("dvr_uptime_str", "0m")
-            item["rec_tidak_merekam"] = sla.get("dvr_offline_str", "0m")
-            item["rec_success_rate"] = rec_sr
-            item["sla"] = combined_sla
-            item["jumlah_event"] = len([
-                ev for ev in sla.get("trouble_events", [])
-                if ev.get("metric") in ["cpu_dvr", "recording", "camera"]
-                or "dvr" in str(ev.get("category", "")).lower()
-                or "cctv" in str(ev.get("category", "")).lower()
-            ])
-            computed_items.append(item)
+                item["cpu_dvr_uptime"] = sla.get("cpu_dvr_uptime_str", sla.get("gateway_uptime_str", "0m"))
+                item["cpu_dvr_offline"] = sla.get("cpu_dvr_offline_str", sla.get("gateway_offline_str", "0m"))
+                item["cpu_dvr_success_rate"] = cpu_sr
+                item["kamera_success_rate"] = cam_sr
+                item["rec_uptime"] = sla.get("dvr_uptime_str", "0m")
+                item["rec_tidak_merekam"] = sla.get("dvr_offline_str", "0m")
+                item["rec_success_rate"] = rec_sr
+                item["sla"] = combined_sla
+                item["jumlah_event"] = len([
+                    ev for ev in sla.get("trouble_events", [])
+                    if ev.get("metric") in ["cpu_dvr", "recording", "camera"]
+                    or "dvr" in str(ev.get("category", "")).lower()
+                    or "cctv" in str(ev.get("category", "")).lower()
+                ])
+                computed_items.append(item)
+            if is_full_fleet:
+                if len(self._fleet_cache) >= 12:
+                    self._fleet_cache.clear()
+                self._fleet_cache[fleet_cache_key] = {"ts": now_c_ts, "items": [dict(x) for x in computed_items]}
 
         if use_sort:
             reverse = str(sort_dir or "asc").lower() == "desc"
@@ -689,6 +710,14 @@ class DVRReportService:
         - Trouble Incident History events with categories
         """
         target_id_low = gateway_id.lower().strip()
+        det_key = (target_id_low, (date_range or "").strip())
+        now_ts = time.time()
+        if not hasattr(self, "_detail_cache"):
+            self._detail_cache: Dict[Any, Any] = {}
+        cached_det = self._detail_cache.get(det_key)
+        if cached_det and (now_ts - cached_det["ts"]) < 30.0:
+            return cached_det["data"]
+
         for gid, data in self._live_gateways.items():
             g_uuid = str(data.get("device_uuid") or data.get("detail", {}).get("device_uuid") or "").lower()
             if gid.lower() == target_id_low or (g_uuid and g_uuid == target_id_low):
@@ -1211,6 +1240,9 @@ class DVRReportService:
                 detail["jumlah_event"] = len(dvr_events_d)
                 detail["daily_breakdown"] = sla.get("daily_breakdown", [])
                 detail["daily_summary"] = sla.get("daily_summary")
+                if len(self._detail_cache) > 100:
+                    self._detail_cache.clear()
+                self._detail_cache[det_key] = {"ts": now_ts, "data": detail}
                 return detail
 
         if self._live_gateways:

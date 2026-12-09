@@ -810,32 +810,49 @@ class FleetAnalyticsService:
                 and dt_end > now_utc
             )
 
-            if is_ongoing_hour:
+            all_dev_uuids = [uuid.UUID(did) for did in all_dev_ids]
+            if not all_dev_uuids:
+                active_rows = []
+            elif is_ongoing_hour:
                 active_rows = db.execute(
                     text(
                         """
-                        SELECT DISTINCT ON (device_id)
-                            device_id, recorded_at, overall_status, temperature_c, signal_csq, nvr_status,
-                            raw_payload::text AS raw_text
-                        FROM gateway_telemetry_history
-                        WHERE recorded_at >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '1 hour'
-                        ORDER BY device_id, recorded_at DESC
+                        SELECT d.id, t.recorded_at, t.overall_status, t.temperature_c, t.signal_csq, t.nvr_status,
+                               t.raw_payload::text AS raw_text
+                        FROM devices d
+                        JOIN LATERAL (
+                            SELECT recorded_at, overall_status, temperature_c, signal_csq, nvr_status, raw_payload
+                            FROM gateway_telemetry_history g
+                            WHERE g.device_id = d.id
+                              AND g.recorded_at >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '1 hour'
+                            ORDER BY g.recorded_at DESC
+                            LIMIT 1
+                        ) t ON TRUE
+                        WHERE d.id = ANY(:ids)
                         """
-                    )
+                    ),
+                    {"ids": all_dev_uuids},
                 ).fetchall()
             else:
                 active_rows = db.execute(
                     text(
                         """
-                        SELECT DISTINCT ON (device_id)
-                            device_id, recorded_at, overall_status, temperature_c, signal_csq, nvr_status,
-                            raw_payload::text AS raw_text
-                        FROM gateway_telemetry_history
-                        WHERE recorded_at >= :dt_start AND recorded_at < :dt_end
-                        ORDER BY device_id, recorded_at DESC
+                        SELECT d.id, t.recorded_at, t.overall_status, t.temperature_c, t.signal_csq, t.nvr_status,
+                               t.raw_payload::text AS raw_text
+                        FROM devices d
+                        JOIN LATERAL (
+                            SELECT recorded_at, overall_status, temperature_c, signal_csq, nvr_status, raw_payload
+                            FROM gateway_telemetry_history g
+                            WHERE g.device_id = d.id
+                              AND g.recorded_at >= :dt_start
+                              AND g.recorded_at < :dt_end
+                            ORDER BY g.recorded_at DESC
+                            LIMIT 1
+                        ) t ON TRUE
+                        WHERE d.id = ANY(:ids)
                         """
                     ),
-                    {"dt_start": dt_start, "dt_end": dt_end},
+                    {"ids": all_dev_uuids, "dt_start": dt_start, "dt_end": dt_end},
                 ).fetchall()
 
             active_map: Dict[str, Dict[str, Any]] = {}
@@ -1356,29 +1373,53 @@ class FleetAnalyticsService:
             ).fetchall()
             presence_map = {str(r[0]): (int(r[1] or 0), r[2]) for r in presence_rows}
 
-            # Incidents in period per device (with component breakdown)
+            # Incidents in period per device — deduplicated identically to Report SLA (1 Device Offline = 1 incident)
             inc_rows = db.execute(
                 text(
                     """
-                    SELECT device_id,
-                           COUNT(*) AS inc_cnt,
-                           SUM(CASE WHEN metric = 'cellular' THEN 1 ELSE 0 END) AS cell_cnt,
-                           SUM(CASE WHEN metric = 'cpu_dvr' THEN 1 ELSE 0 END) AS dvr_cnt,
-                           SUM(CASE WHEN metric = 'cpu_modem' THEN 1 ELSE 0 END) AS modem_cnt
+                    SELECT device_id, start_time, metric, duration_minutes, description
                     FROM gateway_incident_alerts
-                    WHERE start_time >= :start_utc AND start_time <= :end_utc
-                    GROUP BY device_id
+                    WHERE deleted_at IS NULL
+                      AND start_time >= :start_utc
+                      AND start_time <= :end_utc
                     """
                 ),
                 {"start_utc": start_utc, "end_utc": end_utc},
             ).fetchall()
-            period_inc_map = {
-                str(r[0]): (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0), int(r[4] or 0))
-                for r in inc_rows
-            }
+            period_inc_map: Dict[str, List[float]] = {}
+            seen_offline_keys = set()
+            for r in inc_rows:
+                d_str = str(r[0])
+                a_st = r[1]
+                a_met = str(r[2] or "").lower()
+                a_dur = max(0.0, float(r[3] or 0.0))
+                a_desc = str(r[4] or "").lower()
+                is_off = any(
+                    k in a_desc
+                    for k in ("gateway offline", "device offline", "telemetry disconnected", "telemetry stopped")
+                )
+                if is_off:
+                    off_key = (d_str, a_st.strftime("%Y-%m-%d %H:%M") if a_st else "")
+                    if off_key in seen_offline_keys:
+                        continue
+                    seen_offline_keys.add(off_key)
+                rec = period_inc_map.get(d_str)
+                if rec is None:
+                    rec = [0, 0, 0, 0, 0.0]  # [total, cell, dvr, modem, downtime_min]
+                    period_inc_map[d_str] = rec
+                rec[0] += 1
+                if not is_off:
+                    if a_met == "cellular":
+                        rec[1] += 1
+                    elif a_met == "cpu_dvr":
+                        rec[2] += 1
+                    elif a_met == "cpu_modem":
+                        rec[3] += 1
+                rec[4] += a_dur
 
             total_possible_hours = observed_hours * len(devs_map)
             total_downtime_hours = 0.0
+            total_inc_downtime_min = 0.0
             total_incidents = 0
             total_cellular_inc = 0
             total_dvr_inc = 0
@@ -1404,14 +1445,18 @@ class FleetAnalyticsService:
 
                 sla_pct = round((uptime_hrs / observed_hours) * 100.0, 2) if observed_hours > 0 else 100.0
                 failure_pct = round(100.0 - sla_pct, 2)
-                inc_cnt, cell_i, dvr_i, modem_i = period_inc_map.get(did, (0, 0, 0, 0))
+                inc_rec = period_inc_map.get(did)
+                inc_cnt = int(inc_rec[0]) if inc_rec else 0
+                cell_i = int(inc_rec[1]) if inc_rec else 0
+                dvr_i = int(inc_rec[2]) if inc_rec else 0
+                modem_i = int(inc_rec[3]) if inc_rec else 0
+                inc_down_min = float(inc_rec[4]) if inc_rec else 0.0
                 if downtime_hrs > 0.5:
                     affected_devices += 1
 
-                # MTBF & MTTR
-                eff_failures = max(inc_cnt, 1 if downtime_hrs >= 1.0 else 0)
-                mtbf_hrs = round(uptime_hrs / eff_failures, 1) if eff_failures > 0 else round(observed_hours, 1)
-                mttr_hrs = round(downtime_hrs / eff_failures, 2) if eff_failures > 0 else 0.0
+                # MTBF & MTTR (Aligned with Report SLA: MTTR = Incident Downtime / Incidents, MTBF = Uptime / Incidents)
+                mtbf_hrs = round(uptime_hrs / inc_cnt, 1) if inc_cnt > 0 else round(observed_hours, 1)
+                mttr_hrs = round((inc_down_min / 60.0) / inc_cnt, 2) if inc_cnt > 0 else 0.0
 
                 is_online = bool(last_seen and (now_utc - last_seen).total_seconds() <= 900)
                 prov = self._device_operators.get(did, "Unknown")
@@ -1424,6 +1469,7 @@ class FleetAnalyticsService:
                 cause_label = REASON_LABELS.get(cause_cat, "Healthy") if cause_cat != "online" else "Healthy"
 
                 total_downtime_hours += downtime_hrs
+                total_inc_downtime_min += inc_down_min
                 total_incidents += inc_cnt
                 total_cellular_inc += cell_i
                 total_dvr_inc += dvr_i
@@ -1480,9 +1526,15 @@ class FleetAnalyticsService:
             total_uptime_hours = max(0.0, total_possible_hours - total_downtime_hours)
             overall_sla = round((total_uptime_hours / total_possible_hours) * 100.0, 2) if total_possible_hours > 0 else 100.0
             overall_failure = round(100.0 - overall_sla, 2)
-            overall_eff_fail = max(total_incidents, affected_devices)
-            overall_mtbf = round(total_uptime_hours / overall_eff_fail, 1) if overall_eff_fail > 0 else round(expected_hours_int, 1)
-            overall_mttr = round(total_downtime_hours / overall_eff_fail, 2) if overall_eff_fail > 0 else 0.0
+            # Identical MTBF & MTTR formula with Report SLA:
+            # MTBF = ((Period Hours * Total Devices) - Total Incident Downtime Hours) / Total Incidents
+            # MTTR = Total Incident Downtime Hours / Total Incidents
+            total_fleet_uptime_hours = max(
+                0.0,
+                (period_hours * max(1, len(devs_map))) - (total_inc_downtime_min / 60.0),
+            )
+            overall_mtbf = round(total_fleet_uptime_hours / total_incidents, 1) if total_incidents > 0 else round(period_hours, 1)
+            overall_mttr = round((total_inc_downtime_min / 60.0) / total_incidents, 2) if total_incidents > 0 else 0.0
 
             providers_out = []
             for ps in sorted(provider_stats.values(), key=lambda x: -x["downtime_hours"]):

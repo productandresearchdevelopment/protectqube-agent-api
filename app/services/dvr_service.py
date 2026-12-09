@@ -1643,6 +1643,7 @@ class DVRService:
             sla = sla_calculator_service.calculate_device_sla(
                 dev_id,
                 live_payload=raw_payload,
+                skip_history_rows=True,
                 exclude_device_offline=True,
             )
             for idx, ev in enumerate(sla.get("trouble_events", []), 1):
@@ -1836,13 +1837,20 @@ class DVRService:
         return detail
 
     def get_gateway_detail(self, gateway_id: str) -> Dict[str, Any]:
-        """Detailed telemetry for a specific gateway DVR and real Camera recording channels"""
+        """Detailed telemetry for a specific gateway DVR and real Camera recording channels (15s cached)"""
         self._sync_freshness()
+        target_id_low = gateway_id.lower().strip()
+        now_ts = time.time()
+        if not hasattr(self, "_detail_cache"):
+            self._detail_cache: Dict[str, Any] = {}
+        cached = self._detail_cache.get(target_id_low)
+        if cached and (now_ts - cached["ts"]) < 15.0:
+            return cached["data"]
+
         matched_gw = None
         matched_gid = None
         raw_payload = None
 
-        target_id_low = gateway_id.lower().strip()
         for gid, gdata in self._live_gateways.items():
             g_uuid = str(gdata.get("device_uuid") or gdata.get("detail_item", {}).get("device_uuid") or "").lower()
             if gid.lower() == target_id_low or (g_uuid and g_uuid == target_id_low) or target_id_low in gid.lower():
@@ -1882,7 +1890,11 @@ class DVRService:
                     "cameras": [],
                 }
 
-        return self._enrich_detail_with_history(matched_gw, matched_gid or gateway_id, raw_payload)
+        res = self._enrich_detail_with_history(matched_gw, matched_gid or gateway_id, raw_payload)
+        if len(self._detail_cache) > 100:
+            self._detail_cache.clear()
+        self._detail_cache[target_id_low] = {"ts": now_ts, "data": res}
+        return res
 
     def reboot_gateway_nvr(self, gateway_id: str) -> Dict[str, Any]:
         """
