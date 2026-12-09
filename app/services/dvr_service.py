@@ -19,9 +19,9 @@ def evaluate_dvr_health(d_item: Dict[str, Any]) -> Dict[str, Any]:
     """
     if d_item.get("has_dvr") is False or d_item.get("cpu_dvr") == "Not Installed":
         return {
-            "category": "not_installed",
-            "is_issue": False,
-            "severity": "neutral",
+            "category": "dvr_issue",
+            "is_issue": True,
+            "severity": "warning",
             "cause_label": "Not Installed",
             "summary": "No DVR / NVR unit installed at this site",
         }
