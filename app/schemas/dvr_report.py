@@ -9,11 +9,12 @@ class DVRReportItem(BaseModel):
     location: str
     customer: Optional[str] = "-"
     type: str
+    has_dvr: Optional[bool] = True
     dvr_model: str
     
     cpu_dvr_uptime: str
     cpu_dvr_offline: str
-    cpu_dvr_success_rate: float
+    cpu_dvr_success_rate: Optional[float] = 100.0
     cpu_dvr_avg_resp_ms: int
     
     kamera_total: int
@@ -92,6 +93,7 @@ class DVRReportGatewayDetail(BaseModel):
     status: str
     location: str
     customer: Optional[str] = None
+    has_dvr: Optional[bool] = True
     cpu_dvr_status: Optional[str] = None
     sla: Optional[float] = None
     is_last_known: Optional[bool] = None
@@ -115,6 +117,8 @@ class DVRReportGatewayDetail(BaseModel):
     rec_tidak_merekam_pct: str
     rec_error: str
     rec_error_pct: str
+    camera_offline: Optional[str] = "0m"
+    camera_offline_pct: Optional[str] = "0.0%"
     storage_used_pct: Optional[int] = None
     kamera_total: int
     kamera_online: int

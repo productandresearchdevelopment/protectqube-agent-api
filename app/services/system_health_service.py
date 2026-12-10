@@ -168,19 +168,35 @@ def build_factual_condition(
             label = "No Data Received"
             desc = "No telemetry payload has been received yet"
             severity = "neutral"
+        elif layer_st == "AGENT_DOWN":
+            label = "Agent Down (Host Alive)"
+            if scope == "dvr":
+                desc = f"SmartBox responds to SSH probe, but MQTT telemetry stopped ({dur_str}) — live DVR status unverified"
+            else:
+                desc = "Host responds to SSH probe, but MQTT telemetry stopped"
+            severity = "warning"
         elif scope == "dvr":
-            if nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
+            raw_prop = raw_obj.get("property") if isinstance(raw_obj, dict) else {}
+            if not isinstance(raw_prop, dict):
+                raw_prop = {}
+            is_no_dvr = (
+                table_item.get("has_dvr") is False
+                or table_item.get("cpu_dvr") == "Not Installed"
+                or raw_prop.get("has_dvr") is False
+                or (raw_prop.get("has_dvr") is None and raw_prop.get("total_cameras") == 0 and not raw_prop.get("selected_cameras"))
+            )
+            if is_no_dvr:
+                label = "Not Installed"
+                desc = f"No DVR / NVR unit installed at this site; gateway unreachable for {dur_str}"
+                severity = "neutral"
+            elif nvr_status and str(nvr_status).upper() in ("FAIL", "CRITICAL", "OFFLINE", "DISCONNECTED"):
                 label = "Last DVR Disconnected"
-                desc = f"DVR / NVR was unreachable in the last payload; device offline for {dur_str}"
+                desc = f"DVR / NVR was unreachable in the last payload; gateway unreachable for {dur_str}"
                 severity = "critical"
             else:
                 label = "Last DVR Normal"
-                desc = f"DVR & cameras were normal in the last payload; device offline for {dur_str}"
+                desc = f"DVR & cameras were normal in the last payload; gateway unreachable for {dur_str}"
                 severity = "neutral"
-        elif layer_st == "AGENT_DOWN":
-            label = "Agent Down (Host Alive)"
-            desc = "Host responds to SSH probe, but MQTT telemetry stopped"
-            severity = "warning"
         elif scope == "cellular":
             r_low = raw_reason.lower()
             if raw_cat == "sim_error" or "sim" in r_low:
@@ -2003,7 +2019,9 @@ class SystemHealthService:
                     "id": f"trouble-{idx}",
                     "title": ev_title,
                     "time": ev_time,
+                    "end_time": ev.get("end_time") or ("Present" if ev.get("status") == "Active" else None),
                     "status": "error" if ev.get("status") == "Active" else "warning",
+                    "is_active": ev.get("status") == "Active",
                     "duration": ev.get("duration", "-"),
                     "category": ev.get("category", "SYSTEM"),
                     "epoch": ev_epoch,
@@ -2190,6 +2208,20 @@ class SystemHealthService:
             "voltage": t_item.get("voltage"),
         }
 
+        # Filter System Health Events to Today (WIB) + Active incidents & merge last 50 system log lines
+        from app.services.event_evidence_helper import (
+            filter_today_and_active_events,
+            attach_db_snapshot_evidence,
+            fetch_recent_system_logs,
+        )
+        sh_uuid = detail.get("device_uuid") or g_live.get("device_uuid")
+        detail["recent_logs"] = fetch_recent_system_logs(sh_uuid, detail.get("recent_logs"), max_lines=50)
+        detail["events"] = filter_today_and_active_events(
+            detail.get("events") or [],
+            now_wib.strftime("%Y-%m-%d"),
+            has_active_issue=(not is_online_now or bool(detail.get("hardware_issue"))),
+        )
+
         # Attach factual, cause-matched evidence to System Health events
         ev_list = detail.get("events") or []
         logs_list = detail.get("recent_logs") or []
@@ -2234,8 +2266,6 @@ class SystemHealthService:
                         ev["evidence"] = msg_l[:180]
                         break
 
-        from app.services.event_evidence_helper import attach_db_snapshot_evidence
-        sh_uuid = detail.get("device_uuid") or g_live.get("device_uuid")
         attach_db_snapshot_evidence(ev_list, sh_uuid, "system", now_wib)
         return detail
 

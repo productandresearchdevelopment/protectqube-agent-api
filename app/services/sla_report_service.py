@@ -272,15 +272,12 @@ class SLAReportService:
             sb_dur = str(sla_dev.get("gateway_uptime_str") or "0m")
 
             # Pillar 2: DVR Uptime (matches Report DVR 100%: (CPU-DVR + Camera Status + Recording) / 3)
-            cpu_dvr_sr = float(sla_sub.get("cpu_dvr_success_rate", sla_sub.get("gateway_sla_pct", 100.0)))
-            rec_sr = float(sla_sub.get("dvr_sla_pct", 100.0))
             d_entry = dvr_report_service._live_gateways.get(dev_id, {})
             d_item = d_entry.get("report_item") or {}
-            cam_tot = d_item.get("kamera_total", 0)
-            cam_on = d_item.get("kamera_online", 0)
-            cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
-            dvr_sla = round(min(100.0, (cpu_dvr_sr + cam_sr + rec_sr) / 3.0), 1)
-            dvr_dur = str(sla_sub.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
+            live_prop = live_pl.get("property") if isinstance(live_pl, dict) else None
+            has_dvr = (d_item.get("has_dvr", True) is not False) and (
+                not isinstance(live_prop, dict) or live_prop.get("has_dvr") is not False
+            )
 
             # Pillar 3: Network / Cellular Uptime (matches Report Cellular 100%: (CPU-Modem + Network) / 2)
             cpu_modem_sr = float(sla_sub.get("gateway_sla_pct", 100.0))
@@ -288,8 +285,25 @@ class SLAReportService:
             cel_sla = round((cpu_modem_sr + net_conn_sr) / 2.0, 1)
             cel_dur = str(sla_sub.get("cellular_uptime_str") or "0m")
 
-            # Composite Overall SLA % = average of Device, DVR, Network
-            sla_uptime = round((gw_sla + cel_sla + dvr_sla) / 3.0, 2)
+            if not has_dvr:
+                dvr_sla = None
+                dvr_dur = "-"
+                # Composite Overall SLA % = average of active pillars only (Device + Cellular)
+                sla_uptime = round((gw_sla + cel_sla) / 2.0, 2)
+            else:
+                cpu_dvr_sr = float(sla_sub.get("cpu_dvr_success_rate", sla_sub.get("gateway_sla_pct", 100.0)))
+                rec_sr = float(sla_sub.get("dvr_sla_pct", 100.0))
+                cam_tot = d_item.get("kamera_total", 0)
+                cam_on = d_item.get("kamera_online", 0)
+                sub_obs_min = float((sla_sub.get("daily_summary") or {}).get("total_obs_min", 0.0) or 0.0)
+                if sub_obs_min <= 0.0:
+                    cam_sr = 0.0
+                else:
+                    cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
+                dvr_sla = round(min(100.0, (cpu_dvr_sr + cam_sr + rec_sr) / 3.0), 1)
+                dvr_dur = str(sla_sub.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
+                # Composite Overall SLA % = average of Device, DVR, Network
+                sla_uptime = round((gw_sla + cel_sla + dvr_sla) / 3.0, 2)
             sla_fail_rate = round(max(0.0, 100.0 - sla_uptime), 2)
 
             # REAL-TIME / CURRENT STATUS — Strictly independent per scope:
@@ -305,7 +319,7 @@ class SLAReportService:
             # 2. DVR & Cellular Status: Connected / Not Connected from each subsystem's own telemetry scope
             # (completely independent of Device Online/Offline)
             cpu_modem_up, network_up, cpu_dvr_up, _is_rec = sla_calculator_service.evaluate_record_status(live_pl)
-            dvr_status = "Connected" if cpu_dvr_up else "Not Connected"
+            dvr_status = "Not Installed" if not has_dvr else ("Connected" if cpu_dvr_up else "Not Connected")
             network_status = "Connected" if (cpu_modem_up and network_up) else "Not Connected"
 
             # SLA Status filter check if applied (Unified 98.0% threshold)
@@ -332,7 +346,7 @@ class SLAReportService:
 
                 # DVR
                 "dvr_status": dvr_status,
-                "dvr_uptime_pct": round(dvr_sla, 1),
+                "dvr_uptime_pct": round(dvr_sla, 1) if dvr_sla is not None else None,
                 "dvr_uptime_duration": dvr_dur,
 
                 # Network
@@ -375,12 +389,13 @@ class SLAReportService:
                     return 2 if row.get("smartbox_status") == "Online" else 0
                 if sb == "dvr_status":
                     st = row.get("dvr_status")
-                    return 2 if st in ("Connected", "Online") else (1 if st == "-" else 0)
+                    return 2 if st in ("Connected", "Online") else (1 if st in ("-", "Not Installed") else 0)
                 if sb == "network_status":
                     st = row.get("network_status")
                     return 2 if st in ("Connected", "Online") else (1 if st == "-" else 0)
                 if sb in ("smartbox_uptime_pct", "dvr_uptime_pct", "network_uptime_pct", "sla_uptime_pct", "sla_failure_rate_pct"):
-                    return float(row.get(sb) or 0.0)
+                    v = row.get(sb)
+                    return float(v) if v is not None else -1.0
                 return float(row.get("sla_uptime_pct") or 0.0)
 
             all_sla_rows.sort(key=_sla_sort_key, reverse=rev)
@@ -401,7 +416,8 @@ class SLAReportService:
         avg_sla_up = round(sum(g["sla_uptime_pct"] for g in all_sla_rows) / max(1, len(all_sla_rows)), 2)
         avg_sla_fail = round(sum(g["sla_failure_rate_pct"] for g in all_sla_rows) / max(1, len(all_sla_rows)), 2)
         avg_sb = round(sum(g["smartbox_uptime_pct"] for g in all_sla_rows) / max(1, len(all_sla_rows)), 2)
-        avg_dvr = round(sum(g["dvr_uptime_pct"] for g in all_sla_rows) / max(1, len(all_sla_rows)), 2)
+        dvr_valid_rows = [g for g in all_sla_rows if g.get("dvr_uptime_pct") is not None]
+        avg_dvr = round(sum(g["dvr_uptime_pct"] for g in dvr_valid_rows) / max(1, len(dvr_valid_rows)), 2) if dvr_valid_rows else 0.0
         avg_net = round(sum(g["network_uptime_pct"] for g in all_sla_rows) / max(1, len(all_sla_rows)), 2)
 
         hitam_items = [g for g in all_sla_rows if "hitam" in g["type"].lower()]
@@ -655,22 +671,36 @@ class SLAReportService:
         gw_sla = float(sla_dev.get("gateway_sla_pct", 100.0))
         sb_dur = str(sla_dev.get("gateway_uptime_str") or "0m")
 
-        cpu_dvr_sr = float(sla_sub.get("cpu_dvr_success_rate", sla_sub.get("gateway_sla_pct", 100.0)))
-        rec_sr = float(sla_sub.get("dvr_sla_pct", 100.0))
         d_entry = dvr_report_service._live_gateways.get(dev_id, {})
         d_item = d_entry.get("report_item") or {}
-        cam_tot = d_item.get("kamera_total", 0)
-        cam_on = d_item.get("kamera_online", 0)
-        cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
-        dvr_sla = round(min(100.0, (cpu_dvr_sr + cam_sr + rec_sr) / 3.0), 1)
-        dvr_dur = str(sla_sub.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
+        live_prop = live_pl.get("property") if isinstance(live_pl, dict) else None
+        has_dvr = (d_item.get("has_dvr", True) is not False) and (
+            not isinstance(live_prop, dict) or live_prop.get("has_dvr") is not False
+        )
 
         cpu_modem_sr = float(sla_sub.get("gateway_sla_pct", 100.0))
         net_conn_sr = float(sla_sub.get("cellular_sla_pct", 100.0))
         cel_sla = round((cpu_modem_sr + net_conn_sr) / 2.0, 1)
         cel_dur = str(sla_sub.get("cellular_uptime_str") or "0m")
 
-        sla_uptime = round((gw_sla + cel_sla + dvr_sla) / 3.0, 2)
+        if not has_dvr:
+            dvr_sla = None
+            dvr_dur = "-"
+            sla_uptime = round((gw_sla + cel_sla) / 2.0, 2)
+        else:
+            cpu_dvr_sr = float(sla_sub.get("cpu_dvr_success_rate", sla_sub.get("gateway_sla_pct", 100.0)))
+            rec_sr = float(sla_sub.get("dvr_sla_pct", 100.0))
+            cam_tot = d_item.get("kamera_total", 0)
+            cam_on = d_item.get("kamera_online", 0)
+            sub_obs_min = float((sla_sub.get("daily_summary") or {}).get("total_obs_min", 0.0) or 0.0)
+            if sub_obs_min <= 0.0:
+                cam_sr = 0.0
+            else:
+                cam_sr = round(min(100.0, (cam_on / max(1, cam_tot)) * 100.0), 1) if cam_tot > 0 else 100.0
+            dvr_sla = round(min(100.0, (cpu_dvr_sr + cam_sr + rec_sr) / 3.0), 1)
+            dvr_dur = str(sla_sub.get("dvr_uptime_str") or d_item.get("cpu_dvr_uptime") or "0m")
+            sla_uptime = round((gw_sla + cel_sla + dvr_sla) / 3.0, 2)
+
         sla_failure = round(max(0.0, 100.0 - sla_uptime), 2)
         meets_sla = sla_uptime >= 98.0  # Threshold is 98%
 
@@ -684,7 +714,7 @@ class SLAReportService:
         smartbox_status = "Online" if sb_live_status == "Online" else "Offline"
 
         cpu_modem_up, network_up, cpu_dvr_up, _is_rec = sla_calculator_service.evaluate_record_status(live_pl)
-        dvr_status = "Connected" if cpu_dvr_up else "Not Connected"
+        dvr_status = "Not Installed" if not has_dvr else ("Connected" if cpu_dvr_up else "Not Connected")
         network_status = "Connected" if (cpu_modem_up and network_up) else "Not Connected"
 
         # Merge Daily Breakdown: Device (sla_dev) + DVR & Network (sla_sub)
@@ -751,9 +781,9 @@ class SLAReportService:
             "smartbox_uptime_duration": sb_dur,
             "smartbox_offline_duration": sla_dev.get("gateway_offline_str", "0m"),
             "dvr_status": dvr_status,
-            "dvr_uptime_pct": round(dvr_sla, 1),
+            "dvr_uptime_pct": round(dvr_sla, 1) if dvr_sla is not None else None,
             "dvr_uptime_duration": dvr_dur,
-            "dvr_offline_duration": sla_sub.get("dvr_offline_str", "0m"),
+            "dvr_offline_duration": "-" if not has_dvr else sla_sub.get("dvr_offline_str", "0m"),
             "network_status": network_status,
             "network_uptime_pct": round(cel_sla, 1),
             "network_uptime_duration": cel_dur,
@@ -978,9 +1008,14 @@ class SLAReportService:
             c_sb.alignment = Alignment(horizontal="right")
 
             ws.cell(row=r_idx, column=7, value=g.get("dvr_status", "Not Connected")).alignment = Alignment(horizontal="center")
-            c_dvr = ws.cell(row=r_idx, column=8, value=round(float(g.get("dvr_uptime_pct", 100.0)) / 100.0, 3))
-            c_dvr.number_format = '0.0%'
-            c_dvr.alignment = Alignment(horizontal="right")
+            dvr_val = g.get("dvr_uptime_pct")
+            if dvr_val is None:
+                c_dvr = ws.cell(row=r_idx, column=8, value="-")
+                c_dvr.alignment = Alignment(horizontal="center")
+            else:
+                c_dvr = ws.cell(row=r_idx, column=8, value=round(float(dvr_val) / 100.0, 3))
+                c_dvr.number_format = '0.0%'
+                c_dvr.alignment = Alignment(horizontal="right")
 
             ws.cell(row=r_idx, column=9, value=g.get("network_status", "Not Connected")).alignment = Alignment(horizontal="center")
             c_net = ws.cell(row=r_idx, column=10, value=round(float(g.get("network_uptime_pct", 100.0)) / 100.0, 3))

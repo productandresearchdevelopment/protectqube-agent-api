@@ -203,6 +203,52 @@ class SLACalculatorService:
         return ts_str, cpu_down, net_down, dvr_down, is_rec, rec_loss_ratio, cam_statuses
 
     @staticmethod
+    def _is_midnight_rollover_fp(
+        payload: Optional[Dict[str, Any]],
+        dt_wib: Optional[datetime] = None,
+    ) -> bool:
+        """
+        Detects the SmartBox NVR ISAPI midnight rollover false positive:
+        between 00:00 and 06:59 WIB (before UTC midnight), NVR ISAPI queries
+        anchor `latest_record_time` at `YYYY-MM-DD 00:00:00 WIB`, causing healthy
+        NVRs to report `is_recording=False` once past 01:00 WIB (age >= 60m).
+        """
+        if not payload or not isinstance(payload, dict):
+            return False
+        nvr = payload.get("nvr_surveillance")
+        if not isinstance(nvr, dict):
+            return False
+        rec = nvr.get("recording")
+        if not isinstance(rec, dict):
+            return False
+        latest_rt = str(rec.get("latest_record_time") or "")
+        if " 00:00:00 " not in latest_rt:
+            return False
+
+        # Resolve local WIB hour from dt_wib or payload datetime_utc7
+        hr_wib: Optional[int] = None
+        if dt_wib is not None:
+            hr_wib = dt_wib.hour
+        else:
+            ts_str = str(payload.get("datetime_utc7") or "")
+            m_hr = re.search(r"\d{4}-\d{2}-\d{2}\s+(\d{2}):\d{2}", ts_str)
+            if m_hr:
+                try:
+                    hr_wib = int(m_hr.group(1))
+                except ValueError:
+                    hr_wib = None
+            else:
+                hr_wib = datetime.now(timezone.utc).astimezone(WIB).hour
+
+        if hr_wib is None or hr_wib >= 7:
+            return False
+
+        nvr_stat = str(nvr.get("status") or "").strip().upper()
+        if nvr_stat in {"OFFLINE", "DISCONNECTED", "NOT_INSTALLED"}:
+            return False
+        return True
+
+    @staticmethod
     def evaluate_record_status(
         payload: Optional[Dict[str, Any]],
         sim_status_db: Optional[str] = None,
@@ -322,6 +368,10 @@ class SLACalculatorService:
 
         if is_recording is None:
             is_recording = bool(is_rec_db)
+
+        # Suppress SmartBox NVR ISAPI midnight rollover false positive (00:00-06:59 WIB)
+        if cpu_dvr_up and is_recording is False and SLACalculatorService._is_midnight_rollover_fp(payload):
+            is_recording = True
 
         if network_up is None:
             if not cpu_modem_up:
@@ -1045,6 +1095,8 @@ class SLACalculatorService:
         if not dvr_ok:
             return []
 
+        is_midnight_fp = self._is_midnight_rollover_fp(live_payload, now_wib)
+
         conf_cam_ids = self._resolve_configured_cam_ids(live_payload)
         nvr = live_payload.get("nvr_surveillance") or {}
         rec = nvr.get("recording") or {}
@@ -1072,6 +1124,8 @@ class SLACalculatorService:
             if "HDD_FULL" in code or "STORAGE" in code:
                 continue
             if "CAMERA_RECORDING_STALLED" not in code and "CAMERA_OFFLINE" not in code:
+                continue
+            if is_midnight_fp and "CAMERA_RECORDING_STALLED" in code:
                 continue
 
             cam_m = re.search(r'\b(?:kamera|camera|ch|channel)\s*#?\s*0*(\d+)\b', f"{comp} {msg}", re.IGNORECASE)
@@ -1259,7 +1313,12 @@ class SLACalculatorService:
                     except Exception:
                         pass
 
+        device_offline_alerts = []
         if exclude_device_offline and alerts:
+            device_offline_alerts = [
+                a for a in alerts
+                if self._is_generic_offline_alert(getattr(a, "description", ""))
+            ]
             alerts = [
                 a for a in alerts
                 if not self._is_generic_offline_alert(getattr(a, "description", ""))
@@ -1785,9 +1844,10 @@ class SLACalculatorService:
                 first_seen_dt=self._get_device_period_first_seen_wib(device_id, start_dt, end_dt),
                 exclude_device_offline=exclude_device_offline,
                 device_id=device_id,
+                device_offline_alerts=device_offline_alerts,
             )
 
-            if daily_summary and daily_summary.get("total_obs_min"):
+            if daily_summary and daily_summary.get("total_obs_min") is not None:
                 obs_sec = daily_summary["total_obs_min"] * 60.0
                 gw_up_str = self._format_duration(daily_summary["total_cpu_modem_uptime_min"] * 60.0)
                 gw_off_str = self._format_duration(daily_summary["total_cpu_modem_downtime_min"] * 60.0)
@@ -2041,9 +2101,10 @@ class SLACalculatorService:
             first_seen_dt=self._get_device_period_first_seen_wib(device_id, start_dt, end_dt),
             exclude_device_offline=exclude_device_offline,
             device_id=device_id,
+            device_offline_alerts=device_offline_alerts,
         )
 
-        if daily_summary and daily_summary.get("total_obs_min"):
+        if daily_summary and daily_summary.get("total_obs_min") is not None:
             total_obs_sec = daily_summary["total_obs_min"] * 60.0
             gw_uptime_sec = daily_summary["total_cpu_modem_uptime_min"] * 60.0
             gw_downtime_sec = daily_summary["total_cpu_modem_downtime_min"] * 60.0
@@ -2301,6 +2362,7 @@ class SLACalculatorService:
             raw_by_dev: Dict[str, List[datetime]] = {}
             db = None
             try:
+                from sqlalchemy import text as _sa_text
                 from app.models.gateway_models import Device
                 db = SessionLocal()
                 q_rows = (
@@ -2316,6 +2378,10 @@ class SLACalculatorService:
                         GatewayTelemetryHistory.recorded_at >= s_utc,
                         GatewayTelemetryHistory.recorded_at <= e_utc,
                         GatewayTelemetryHistory.nvr_recording.is_(False),
+                        _sa_text(
+                            "NOT (EXTRACT(HOUR FROM (gateway_telemetry_history.recorded_at + INTERVAL '7 hours')) < 7 "
+                            "AND CAST(gateway_telemetry_history.raw_payload AS TEXT) LIKE '%\"latest_record_time\": \"% 00:00:00 %')"
+                        ),
                     )
                     .order_by(Device.name, GatewayTelemetryHistory.recorded_at.asc())
                     .all()
@@ -2383,6 +2449,151 @@ class SLACalculatorService:
 
         return result_spans, active_start
 
+    def _get_telemetry_offline_gaps(
+        self,
+        device_id: Optional[str],
+        start_dt: Optional[datetime],
+        end_dt: Optional[datetime],
+        device_first_dt: Optional[datetime] = None,
+        now_wib: Optional[datetime] = None,
+    ) -> List[Tuple[datetime, datetime]]:
+        """
+        Single Source of Truth for actual telemetry silence gaps (> GAP_THRESHOLD_SECONDS / 15m)
+        directly from GatewayTelemetryHistory.recorded_at (bulk-cached 60s across all devices).
+        Enforces strict "No Data != Up": any interval > 15m without received telemetry is treated
+        as an offline gap even if gateway_incident_alerts missed recording an alert.
+        """
+        if not device_id:
+            return []
+
+        import time as _time
+        now_wib = now_wib or datetime.now(timezone.utc).astimezone(WIB)
+        now_ts = _time.time()
+
+        if start_dt and end_dt:
+            s_wib = start_dt.astimezone(WIB) if start_dt.tzinfo else start_dt.replace(tzinfo=WIB)
+            e_wib = end_dt.astimezone(WIB) if end_dt.tzinfo else end_dt.replace(tzinfo=WIB)
+        else:
+            s_wib = now_wib.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            e_wib = now_wib
+
+        eff_e_wib = min(e_wib, now_wib)
+        s_utc = s_wib.astimezone(timezone.utc).replace(tzinfo=None)
+        e_utc = eff_e_wib.astimezone(timezone.utc).replace(tzinfo=None)
+
+        period_key = f"{s_utc.strftime('%Y-%m-%d')}|{e_utc.strftime('%Y-%m-%d')}"
+        if not hasattr(self, "_telemetry_gaps_cache"):
+            self._telemetry_gaps_cache: Dict[
+                str,
+                Tuple[
+                    float,
+                    Dict[str, List[Tuple[datetime, datetime]]],
+                    Dict[str, Tuple[datetime, datetime]],
+                ],
+            ] = {}
+
+        cached_entry = self._telemetry_gaps_cache.get(period_key)
+        if not cached_entry or (now_ts - cached_entry[0]) >= 60.0:
+            gaps_map: Dict[str, List[Tuple[datetime, datetime]]] = {}
+            bounds_map: Dict[str, Tuple[datetime, datetime]] = {}
+            db = None
+            try:
+                from sqlalchemy import text as _sa_text
+                db = SessionLocal()
+
+                # 1. All inter-row telemetry gaps > GAP_THRESHOLD_SECONDS across all devices in period
+                gap_sql = _sa_text("""
+                    WITH ordered AS (
+                        SELECT
+                            t.device_id,
+                            d.name AS device_name,
+                            t.recorded_at,
+                            LAG(t.recorded_at) OVER (PARTITION BY t.device_id ORDER BY t.recorded_at) AS prev_at
+                        FROM gateway_telemetry_history t
+                        JOIN devices d ON d.id = t.device_id
+                        WHERE t.deleted_at IS NULL
+                          AND t.recorded_at >= :s_utc
+                          AND t.recorded_at <= :e_utc
+                    )
+                    SELECT device_id, device_name, prev_at, recorded_at
+                    FROM ordered
+                    WHERE prev_at IS NOT NULL
+                      AND EXTRACT(EPOCH FROM (recorded_at - prev_at)) > :gap_sec
+                    ORDER BY device_id, prev_at
+                """)
+                gap_rows = db.execute(
+                    gap_sql,
+                    {"s_utc": s_utc, "e_utc": e_utc, "gap_sec": float(GAP_THRESHOLD_SECONDS)},
+                ).fetchall()
+
+                for d_uuid, d_name, prev_at, rec_at in gap_rows:
+                    if not prev_at or not rec_at:
+                        continue
+                    gs = prev_at.replace(tzinfo=timezone.utc).astimezone(WIB) if prev_at.tzinfo is None else prev_at.astimezone(WIB)
+                    ge = rec_at.replace(tzinfo=timezone.utc).astimezone(WIB) if rec_at.tzinfo is None else rec_at.astimezone(WIB)
+                    if ge <= gs:
+                        continue
+                    key_name = str(d_name or d_uuid)
+                    gaps_map.setdefault(key_name, []).append((gs, ge))
+                    if d_name and str(d_uuid) != key_name:
+                        gaps_map.setdefault(str(d_uuid), []).append((gs, ge))
+
+                # 2. Per-device first & last recorded_at in period (for leading/trailing gap detection)
+                bounds_sql = _sa_text("""
+                    SELECT
+                        t.device_id,
+                        d.name AS device_name,
+                        MIN(t.recorded_at) AS min_at,
+                        MAX(t.recorded_at) AS max_at
+                    FROM gateway_telemetry_history t
+                    JOIN devices d ON d.id = t.device_id
+                    WHERE t.deleted_at IS NULL
+                      AND t.recorded_at >= :s_utc
+                      AND t.recorded_at <= :e_utc
+                    GROUP BY t.device_id, d.name
+                """)
+                bound_rows = db.execute(bounds_sql, {"s_utc": s_utc, "e_utc": e_utc}).fetchall()
+                for d_uuid, d_name, min_at, max_at in bound_rows:
+                    if not min_at or not max_at:
+                        continue
+                    mn = min_at.replace(tzinfo=timezone.utc).astimezone(WIB) if min_at.tzinfo is None else min_at.astimezone(WIB)
+                    mx = max_at.replace(tzinfo=timezone.utc).astimezone(WIB) if max_at.tzinfo is None else max_at.astimezone(WIB)
+                    key_name = str(d_name or d_uuid)
+                    bounds_map[key_name] = (mn, mx)
+                    if d_name and str(d_uuid) != key_name:
+                        bounds_map[str(d_uuid)] = (mn, mx)
+            except Exception as e:
+                logger.debug(f"Could not preload telemetry offline gaps: {e}")
+            finally:
+                if db:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+
+            self._telemetry_gaps_cache[period_key] = (now_ts, gaps_map, bounds_map)
+            cached_entry = self._telemetry_gaps_cache[period_key]
+
+        dev_key = str(device_id)
+        result: List[Tuple[datetime, datetime]] = list(cached_entry[1].get(dev_key, []))
+        bounds = cached_entry[2].get(dev_key)
+
+        if bounds:
+            min_rec_wib, max_rec_wib = bounds
+            # Leading gap: device already existed before period start, but first telemetry in period arrived > 15m late
+            if device_first_dt and device_first_dt < s_wib and (min_rec_wib - s_wib).total_seconds() > GAP_THRESHOLD_SECONDS:
+                result.append((s_wib, min_rec_wib))
+            # Trailing gap: last telemetry in period stopped > 15m before period end / now
+            if eff_e_wib > max_rec_wib and (eff_e_wib - max_rec_wib).total_seconds() > GAP_THRESHOLD_SECONDS:
+                result.append((max_rec_wib, eff_e_wib))
+        else:
+            # Zero telemetry rows in this entire period: if device already existed, whole window is offline
+            eff_s_wib = max(s_wib, device_first_dt) if device_first_dt else s_wib
+            if eff_e_wib > eff_s_wib and (eff_e_wib - eff_s_wib).total_seconds() > GAP_THRESHOLD_SECONDS:
+                result.append((eff_s_wib, eff_e_wib))
+
+        return result
+
     def calculate_daily_breakdown(
         self,
         start_dt: Optional[datetime],
@@ -2395,6 +2606,7 @@ class SLACalculatorService:
         first_seen_dt: Optional[datetime] = None,
         exclude_device_offline: bool = False,
         device_id: Optional[str] = None,
+        device_offline_alerts: Optional[List[Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Menghasilkan rincian SLA harian (Day 1..Day N) dengan algoritma Daily Time-Slicing:
@@ -2536,7 +2748,11 @@ class SLACalculatorService:
                     e = (a.end_time.astimezone(WIB) if a.end_time.tzinfo else a.end_time.replace(tzinfo=timezone.utc).astimezone(WIB)) if a.end_time else now_wib
                     if e > s:
                         if a.metric == "cpu_modem":
-                            cpu_raw.append((s, e))
+                            # System Health (exclude_device_offline=False) tracks pure SmartBox Device availability
+                            # (generic Device Offline alerts + telemetry silence > 15m), separate from USB modem
+                            # hardware disconnects ([MODEM-CPU: TERPUTUS]) which belong to Cellular/Modem reporting.
+                            if exclude_device_offline or self._is_generic_offline_alert(getattr(a, "description", "")):
+                                cpu_raw.append((s, e))
                             cell_raw.append((s, e))  # Modem hardware loss directly cascades to cellular network downtime!
                         elif a.metric == "cellular":
                             cell_raw.append((s, e))
@@ -2570,7 +2786,49 @@ class SLACalculatorService:
                 if st_dt and now_wib > st_dt:
                     rec_raw.append((st_dt, now_wib))
 
-        # Provisional offline: if gateway stopped sending telemetry > 10 minutes, stop Uptime at last_seen_dt
+        # Authoritative timestamp-verified offline gaps (> 15m without any telemetry row in DB).
+        # Enforces strict "No Data != Up": never count silent/unplugged periods as Uptime even if
+        # gateway_incident_alerts missed recording an offline alert.
+        telemetry_gaps = self._get_telemetry_offline_gaps(
+            device_id=device_id,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            device_first_dt=device_first_dt,
+            now_wib=now_wib,
+        )
+
+        # Observed Availability (ITIL/SRE standard): when exclude_device_offline=True,
+        # collect SmartBox offline intervals (generic offline alerts + telemetry silence gaps > 15m + ongoing silent gap)
+        # so unobserved offline time is excluded from BOTH Record (Uptime) and Observation Total
+        # (never falsely counted as Recording Uptime, and never double-penalizing DVR for gateway outages).
+        unobserved_raw: List[Tuple[datetime, datetime]] = []
+        if exclude_device_offline:
+            if device_offline_alerts:
+                for a in device_offline_alerts:
+                    if getattr(a, "start_time", None):
+                        s = a.start_time.astimezone(WIB) if a.start_time.tzinfo else a.start_time.replace(tzinfo=timezone.utc).astimezone(WIB)
+                        e = (a.end_time.astimezone(WIB) if a.end_time.tzinfo else a.end_time.replace(tzinfo=timezone.utc).astimezone(WIB)) if a.end_time else now_wib
+                        if e > s:
+                            unobserved_raw.append((s, e))
+            for gs, ge in telemetry_gaps:
+                if ge > gs:
+                    unobserved_raw.append((gs, ge))
+            if last_seen_dt and (now_wib - last_seen_dt).total_seconds() > GAP_THRESHOLD_SECONDS:
+                unobserved_raw.append((last_seen_dt, now_wib))
+        unobserved_merged = self._merge_intervals(unobserved_raw) if unobserved_raw else []
+
+        # When exclude_device_offline=False (System Health / SLA Device column):
+        # merge every telemetry silence gap > 15m directly into Downtime across all subsystems.
+        if not exclude_device_offline and telemetry_gaps:
+            for gs, ge in telemetry_gaps:
+                if ge > gs:
+                    gap_span = (gs, ge)
+                    cpu_raw.append(gap_span)
+                    cell_raw.append(gap_span)
+                    dvr_raw.append(gap_span)
+                    rec_raw.append(gap_span)
+
+        # Provisional offline: if gateway stopped sending telemetry > 15 minutes, stop Uptime at last_seen_dt
         # and count [last_seen_dt, now_wib] as ongoing downtime across all subsystems until telemetry recovers.
         if not exclude_device_offline and last_seen_dt and (now_wib - last_seen_dt).total_seconds() > GAP_THRESHOLD_SECONDS:
             offline_span = (last_seen_dt, now_wib)
@@ -2598,6 +2856,14 @@ class SLACalculatorService:
                 d_end = min(d_end, now_wib)
 
             day_obs_sec = min(86400.0, max(60.0, (d_end - d_start).total_seconds()))
+            if exclude_device_offline and unobserved_merged:
+                day_unobs_sec = 0.0
+                for us, ue in unobserved_merged:
+                    ov_s = max(us, d_start)
+                    ov_e = min(ue, d_end)
+                    if ov_e > ov_s:
+                        day_unobs_sec += (ov_e - ov_s).total_seconds()
+                day_obs_sec = max(0.0, day_obs_sec - day_unobs_sec)
             day_quota_min = round(day_obs_sec / 60.0, 1)
 
             day_cpu_down_sec = 0.0
@@ -2652,7 +2918,7 @@ class SLACalculatorService:
                         try:
                             m_dt = datetime.strptime(min_k, "%Y-%m-%d %H:%M").replace(tzinfo=WIB)
                             m_end = m_dt + timedelta(minutes=1)
-                            if v[0] and not any(max(s, m_dt) < min(e, m_end) for s, e in cpu_merged):
+                            if exclude_device_offline and v[0] and not any(max(s, m_dt) < min(e, m_end) for s, e in cpu_merged):
                                 extra_cpu_sec += 60.0
                             if v[1] and not any(max(s, m_dt) < min(e, m_end) for s, e in cell_merged):
                                 extra_cell_sec += 60.0
@@ -2717,25 +2983,25 @@ class SLACalculatorService:
 
             cpu_down_min = round(day_cpu_down_sec / 60.0, 1)
             cpu_up_min = round(max(0.0, day_quota_min - cpu_down_min), 1)
-            cpu_sr = round(max(0.0, min(100.0, (cpu_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 100.0
+            cpu_sr = round(max(0.0, min(100.0, (cpu_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 0.0
             cpu_sla_diff = round(cpu_sr - target_sla_pct, 1)
             cpu_status = "Achieved" if cpu_sr >= target_sla_pct else "Not Achieved"
 
             cell_down_min = round(day_cell_down_sec / 60.0, 1)
             cell_up_min = round(max(0.0, day_quota_min - cell_down_min), 1)
-            cell_sr = round(max(0.0, min(100.0, (cell_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 100.0
+            cell_sr = round(max(0.0, min(100.0, (cell_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 0.0
             cell_sla_diff = round(cell_sr - target_sla_pct, 1)
             cell_status = "Achieved" if cell_sr >= target_sla_pct else "Not Achieved"
 
             dvr_down_min = round(day_dvr_down_sec / 60.0, 1)
             dvr_up_min = round(max(0.0, day_quota_min - dvr_down_min), 1)
-            dvr_sr = round(max(0.0, min(100.0, (dvr_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 100.0
+            dvr_sr = round(max(0.0, min(100.0, (dvr_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 0.0
             dvr_sla_diff = round(dvr_sr - target_sla_pct, 1)
             dvr_status = "Achieved" if dvr_sr >= target_sla_pct else "Not Achieved"
 
             rec_down_min = round(day_rec_down_sec / 60.0, 1)
             rec_up_min = round(max(0.0, day_quota_min - rec_down_min), 1)
-            rec_sr = round(max(0.0, min(100.0, (rec_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 100.0
+            rec_sr = round(max(0.0, min(100.0, (rec_up_min / day_quota_min * 100.0))), 1) if day_quota_min > 0 else 0.0
             rec_sla_diff = round(rec_sr - target_sla_pct, 1)
             rec_status = "Achieved" if rec_sr >= target_sla_pct else "Not Achieved"
 
@@ -2796,19 +3062,19 @@ class SLACalculatorService:
 
         total_cpu_up_min = min(total_obs_min_rounded, round(max(0.0, (total_obs_sec - total_cpu_down_sec) / 60.0), 1))
         total_cpu_down_min = round(total_cpu_down_sec / 60.0, 1)
-        avg_cpu_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_cpu_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 100.0
+        avg_cpu_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_cpu_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 0.0
 
         total_cell_up_min = min(total_obs_min_rounded, round(max(0.0, (total_obs_sec - total_cell_down_sec) / 60.0), 1))
         total_cell_down_min = round(total_cell_down_sec / 60.0, 1)
-        avg_cell_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_cell_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 100.0
+        avg_cell_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_cell_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 0.0
 
         total_dvr_up_min = min(total_obs_min_rounded, round(max(0.0, (total_obs_sec - total_dvr_down_sec) / 60.0), 1))
         total_dvr_down_min = round(total_dvr_down_sec / 60.0, 1)
-        avg_dvr_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_dvr_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 100.0
+        avg_dvr_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_dvr_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 0.0
 
         total_rec_up_min = min(total_obs_min_rounded, round(max(0.0, (total_obs_sec - total_rec_down_sec) / 60.0), 1))
         total_rec_down_min = round(total_rec_down_sec / 60.0, 1)
-        avg_rec_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_rec_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 100.0
+        avg_rec_sr = round(min(100.0, max(0.0, ((total_obs_sec - total_rec_down_sec) / total_obs_sec) * 100.0)), 1) if total_obs_sec > 0 else 0.0
 
         daily_summary = {
             "total_days": len(daily_records),

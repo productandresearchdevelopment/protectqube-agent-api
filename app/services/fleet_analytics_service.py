@@ -359,6 +359,11 @@ class FleetAnalyticsService:
                 FROM devices d
                 LEFT JOIN clients c ON c.id = d.client_id
                 WHERE d.deleted_at IS NULL AND d.is_active = TRUE
+                  AND EXISTS (
+                      SELECT 1
+                      FROM gateway_telemetry_history t
+                      WHERE t.device_id = d.id AND t.deleted_at IS NULL
+                  )
                 """
             )
         ).fetchall()
@@ -1417,8 +1422,41 @@ class FleetAnalyticsService:
                         rec[3] += 1
                 rec[4] += a_dur
 
+            # Single Source of Truth: align 100% with Report SLA (3-pillar SLA, strict No Data > 15m = Offline, 0/0 = 0.0%)
+            from app.services.sla_report_service import sla_report_service
+
+            def _parse_dur_hours(dur_str: Any) -> float:
+                s = str(dur_str or "").strip()
+                if not s or s == "-":
+                    return 0.0
+                tot_m = 0.0
+                m_d = re.search(r"(\d+)\s*d", s)
+                m_h = re.search(r"(\d+)\s*h", s)
+                m_m = re.search(r"(\d+)\s*m", s)
+                if m_d:
+                    tot_m += int(m_d.group(1)) * 1440.0
+                if m_h:
+                    tot_m += int(m_h.group(1)) * 60.0
+                if m_m:
+                    tot_m += int(m_m.group(1))
+                return round(tot_m / 60.0, 2)
+
+            sla_date_range_str = f"{start_wib.strftime('%d %b %Y')} - {end_wib.strftime('%d %b %Y')}"
+            sla_report = sla_report_service.get_report(
+                client=None if (not client or client.lower() == "all") else client,
+                date_range=sla_date_range_str,
+                page=1,
+                page_size=2000,
+            )
+            sla_summary = sla_report.get("summary") or {}
+            sla_rows_by_name = {
+                str(r.get("id")): r for r in (sla_report.get("gateways") or []) if r.get("id")
+            }
+
+            observed_hours = max(1.0, float(period_hours))
             total_possible_hours = observed_hours * len(devs_map)
             total_downtime_hours = 0.0
+            total_uptime_hours_sum = 0.0
             total_inc_downtime_min = 0.0
             total_incidents = 0
             total_cellular_inc = 0
@@ -1432,33 +1470,36 @@ class FleetAnalyticsService:
             devices_list: List[Dict[str, Any]] = []
 
             now_utc = datetime.utcnow()
-            expected_hours_int = max(1.0, round(observed_hours))
 
             for did, d in devs_map.items():
+                sla_row = sla_rows_by_name.get(d["name"])
                 active_hrs, last_seen = presence_map.get(did, (0, None))
-                uptime_hrs = min(observed_hours, float(active_hrs))
-                downtime_hrs = max(0.0, observed_hours - uptime_hrs)
-                # Avoid tiny rounding noise when device reported in all observed hours
-                if active_hrs >= int(observed_hours):
-                    uptime_hrs = observed_hours
-                    downtime_hrs = 0.0
+                if sla_row:
+                    uptime_hrs = _parse_dur_hours(sla_row.get("smartbox_uptime_duration") or sla_row.get("gateway_uptime_str"))
+                    downtime_hrs = _parse_dur_hours(sla_row.get("gateway_offline_str"))
+                    sla_pct = round(float(sla_row.get("sla_uptime_pct") or 0.0), 2)
+                    failure_pct = round(float(sla_row.get("sla_failure_rate_pct") or max(0.0, 100.0 - sla_pct)), 2)
+                    is_online = str(sla_row.get("smartbox_status") or "").strip().lower() == "online"
+                else:
+                    uptime_hrs = min(observed_hours, float(active_hrs))
+                    downtime_hrs = max(0.0, observed_hours - uptime_hrs)
+                    sla_pct = round((uptime_hrs / observed_hours) * 100.0, 2) if observed_hours > 0 else 0.0
+                    failure_pct = round(100.0 - sla_pct, 2)
+                    is_online = bool(last_seen and (now_utc - last_seen).total_seconds() <= 900)
 
-                sla_pct = round((uptime_hrs / observed_hours) * 100.0, 2) if observed_hours > 0 else 100.0
-                failure_pct = round(100.0 - sla_pct, 2)
                 inc_rec = period_inc_map.get(did)
                 inc_cnt = int(inc_rec[0]) if inc_rec else 0
                 cell_i = int(inc_rec[1]) if inc_rec else 0
                 dvr_i = int(inc_rec[2]) if inc_rec else 0
                 modem_i = int(inc_rec[3]) if inc_rec else 0
                 inc_down_min = float(inc_rec[4]) if inc_rec else 0.0
-                if downtime_hrs > 0.5:
+                if downtime_hrs > 0.5 or sla_pct < 98.0:
                     affected_devices += 1
 
                 # MTBF & MTTR (Aligned with Report SLA: MTTR = Incident Downtime / Incidents, MTBF = Uptime / Incidents)
                 mtbf_hrs = round(uptime_hrs / inc_cnt, 1) if inc_cnt > 0 else round(observed_hours, 1)
                 mttr_hrs = round((inc_down_min / 60.0) / inc_cnt, 2) if inc_cnt > 0 else 0.0
 
-                is_online = bool(last_seen and (now_utc - last_seen).total_seconds() <= 900)
                 prov = self._device_operators.get(did, "Unknown")
                 if not is_online and d.get("vpn_ip") and d.get("host_reachable") is True:
                     cause_cat = "agent_down"
@@ -1468,6 +1509,7 @@ class FleetAnalyticsService:
                     cause_cat = "online"
                 cause_label = REASON_LABELS.get(cause_cat, "Healthy") if cause_cat != "online" else "Healthy"
 
+                total_uptime_hours_sum += uptime_hrs
                 total_downtime_hours += downtime_hrs
                 total_inc_downtime_min += inc_down_min
                 total_incidents += inc_cnt
@@ -1491,13 +1533,14 @@ class FleetAnalyticsService:
                 cname = d["client_name"]
                 cl = client_stats.setdefault(
                     cname,
-                    {"client_name": cname, "device_count": 0, "affected_devices": 0, "uptime_hours": 0.0, "downtime_hours": 0.0, "incidents": 0},
+                    {"client_name": cname, "device_count": 0, "affected_devices": 0, "uptime_hours": 0.0, "downtime_hours": 0.0, "sla_sum": 0.0, "incidents": 0},
                 )
                 cl["device_count"] += 1
-                if downtime_hrs > 0.5 or inc_cnt > 0:
+                if downtime_hrs > 0.5 or inc_cnt > 0 or sla_pct < 98.0:
                     cl["affected_devices"] += 1
                 cl["uptime_hours"] += uptime_hrs
                 cl["downtime_hours"] += downtime_hrs
+                cl["sla_sum"] += sla_pct
                 cl["incidents"] += inc_cnt
 
                 devices_list.append(
@@ -1523,18 +1566,21 @@ class FleetAnalyticsService:
 
             devices_list.sort(key=lambda x: (x["sla_pct"], -x["downtime_hours"]))
 
-            total_uptime_hours = max(0.0, total_possible_hours - total_downtime_hours)
-            overall_sla = round((total_uptime_hours / total_possible_hours) * 100.0, 2) if total_possible_hours > 0 else 100.0
-            overall_failure = round(100.0 - overall_sla, 2)
-            # Identical MTBF & MTTR formula with Report SLA:
-            # MTBF = ((Period Hours * Total Devices) - Total Incident Downtime Hours) / Total Incidents
-            # MTTR = Total Incident Downtime Hours / Total Incidents
-            total_fleet_uptime_hours = max(
-                0.0,
-                (period_hours * max(1, len(devs_map))) - (total_inc_downtime_min / 60.0),
-            )
-            overall_mtbf = round(total_fleet_uptime_hours / total_incidents, 1) if total_incidents > 0 else round(period_hours, 1)
-            overall_mttr = round((total_inc_downtime_min / 60.0) / total_incidents, 2) if total_incidents > 0 else 0.0
+            total_uptime_hours = round(total_uptime_hours_sum, 1)
+            # Authoritative Overall KPIs 100% aligned with Report SLA summary
+            if sla_summary and sla_summary.get("total_gateways"):
+                overall_sla = round(float(sla_summary.get("avg_sla_uptime") or 0.0), 2)
+                overall_failure = round(float(sla_summary.get("avg_sla_failure_rate") or max(0.0, 100.0 - overall_sla)), 2)
+                overall_incidents = int(sla_summary.get("total_incidents") or total_incidents)
+                overall_mtbf = float(sla_summary.get("mtbf_hours") or 0.0)
+                overall_mttr = round(float(sla_summary.get("mttr_minutes") or 0.0) / 60.0, 2)
+            else:
+                overall_sla = round(sum(x["sla_pct"] for x in devices_list) / max(1, len(devices_list)), 2)
+                overall_failure = round(max(0.0, 100.0 - overall_sla), 2)
+                overall_incidents = total_incidents
+                total_fleet_uptime_hours = max(0.0, (period_hours * max(1, len(devs_map))) - (total_inc_downtime_min / 60.0))
+                overall_mtbf = round(total_fleet_uptime_hours / total_incidents, 1) if total_incidents > 0 else round(period_hours, 1)
+                overall_mttr = round((total_inc_downtime_min / 60.0) / total_incidents, 2) if total_incidents > 0 else 0.0
 
             providers_out = []
             for ps in sorted(provider_stats.values(), key=lambda x: -x["downtime_hours"]):
@@ -1564,15 +1610,14 @@ class FleetAnalyticsService:
 
             clients_out = []
             for cl in sorted(client_stats.values(), key=lambda x: -x["device_count"]):
-                c_tot = cl["uptime_hours"] + cl["downtime_hours"]
-                c_sla = round((cl["uptime_hours"] / c_tot) * 100.0, 2) if c_tot > 0 else 100.0
+                c_sla = round(cl["sla_sum"] / max(1, cl["device_count"]), 2)
                 clients_out.append(
                     {
                         "client_name": cl["client_name"],
                         "device_count": cl["device_count"],
                         "affected_devices": cl["affected_devices"],
                         "sla_pct": c_sla,
-                        "failure_rate_pct": round(100.0 - c_sla, 2),
+                        "failure_rate_pct": round(max(0.0, 100.0 - c_sla), 2),
                         "downtime_hours": round(cl["downtime_hours"], 1),
                         "incidents": cl["incidents"],
                     }
@@ -1592,7 +1637,7 @@ class FleetAnalyticsService:
                     "total_downtime_hours": round(total_downtime_hours, 1),
                     "sla_pct": overall_sla,
                     "failure_rate_pct": overall_failure,
-                    "total_incidents": total_incidents,
+                    "total_incidents": overall_incidents,
                     "cellular_incidents": total_cellular_inc,
                     "dvr_incidents": total_dvr_inc,
                     "modem_incidents": total_modem_inc,

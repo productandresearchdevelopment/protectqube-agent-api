@@ -2016,6 +2016,7 @@ class CellularService:
                         "id": f"trouble-{idx}",
                         "title": raw_title,
                         "time": ev_time,
+                        "end_time": ev.get("end_time") or ("Present" if ev.get("status") == "Active" else None),
                         "status": "error" if ev.get("status") == "Active" else "warning",
                         "is_active": ev.get("status") == "Active",
                         "duration": ev.get("duration", "-"),
@@ -2502,7 +2503,12 @@ class CellularService:
         }
 
         # Filter Events to Today (WIB) + Active incidents, then attach factual cause-matched & DB snapshot evidence
-        from app.services.event_evidence_helper import filter_today_and_active_events, attach_db_snapshot_evidence
+        from app.services.event_evidence_helper import (
+            filter_today_and_active_events,
+            attach_db_snapshot_evidence,
+            fetch_recent_system_logs,
+        )
+        detail["recent_logs"] = fetch_recent_system_logs(target_uuid, detail.get("recent_logs"), max_lines=50)
         today_wib_iso = now_wib.strftime("%Y-%m-%d")
         detail["events"] = filter_today_and_active_events(
             detail.get("events") or [],

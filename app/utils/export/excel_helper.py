@@ -253,34 +253,54 @@ def build_dvr_report_excel(
         else:
             type_label = raw_type
 
-        cam_tot = gw.get("kamera_total", 0)
-        cam_on = gw.get("kamera_online", 0)
-        cam_loss = gw.get("kamera_offline") if gw.get("kamera_offline") is not None else max(0, cam_tot - cam_on)
-        cam_sr = round((cam_on / max(1, cam_tot)) * 100.0, 1) if cam_tot > 0 else 100.0
+        is_not_installed = gw.get("has_dvr") is False or gw.get("dvr_model") == "Not Installed"
+        if is_not_installed:
+            row_values = [
+                idx,
+                gw.get("location") or gw.get("id") or "-",
+                gw.get("customer") or "-",
+                type_label,
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+            ]
+        else:
+            cam_tot = gw.get("kamera_total", 0)
+            cam_on = gw.get("kamera_online", 0)
+            cam_loss = gw.get("kamera_offline") if gw.get("kamera_offline") is not None else max(0, cam_tot - cam_on)
+            cam_sr = round((cam_on / max(1, cam_tot)) * 100.0, 1) if cam_tot > 0 else 100.0
 
-        cpu_sr = gw.get("cpu_dvr_success_rate")
-        rec_sr = gw.get("rec_success_rate")
-        sla_val = gw.get("sla")
-        if sla_val is None and cpu_sr is not None and rec_sr is not None:
-            sla_val = round((float(cpu_sr) + cam_sr + float(rec_sr)) / 3.0, 1)
+            cpu_sr = gw.get("cpu_dvr_success_rate")
+            rec_sr = gw.get("rec_success_rate")
+            sla_val = gw.get("sla")
+            if sla_val is None and cpu_sr is not None and rec_sr is not None:
+                sla_val = round((float(cpu_sr) + cam_sr + float(rec_sr)) / 3.0, 1)
 
-        row_values = [
-            idx,
-            gw.get("location") or gw.get("id") or "-",
-            gw.get("customer") or "-",
-            type_label,
-            gw.get("cpu_dvr_uptime") or "-",
-            gw.get("cpu_dvr_offline") or "0m",
-            f"{cpu_sr}%" if cpu_sr is not None else "-",
-            gw.get("rec_uptime") or "-",
-            gw.get("rec_tidak_merekam") or "0m",
-            f"{rec_sr}%" if rec_sr is not None else "-",
-            cam_tot,
-            cam_on,
-            cam_loss,
-            f"{cam_sr}%",
-            f"{sla_val}%" if sla_val is not None else "-",
-        ]
+            row_values = [
+                idx,
+                gw.get("location") or gw.get("id") or "-",
+                gw.get("customer") or "-",
+                type_label,
+                gw.get("cpu_dvr_uptime") or "-",
+                gw.get("cpu_dvr_offline") or "0m",
+                f"{cpu_sr}%" if cpu_sr is not None else "-",
+                gw.get("rec_uptime") or "-",
+                gw.get("rec_tidak_merekam") or "0m",
+                f"{rec_sr}%" if rec_sr is not None else "-",
+                cam_tot,
+                cam_on,
+                cam_loss,
+                f"{cam_sr}%",
+                f"{sla_val}%" if sla_val is not None else "-",
+            ]
 
         for col_idx, val in enumerate(row_values, 1):
             cell = ws.cell(row=curr_row, column=col_idx, value=val)

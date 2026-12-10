@@ -23,7 +23,7 @@ def evaluate_dvr_health(d_item: Dict[str, Any]) -> Dict[str, Any]:
             "is_issue": True,
             "severity": "warning",
             "cause_label": "Not Installed",
-            "summary": "No DVR / NVR unit installed at this site",
+            "summary": "No DVR unit installed at this site",
         }
 
     dvr_ok = d_item.get("cpu_dvr") == "Connected"
@@ -120,7 +120,106 @@ class DVRService:
                 if p.get("property"):
                     self._device_properties[dev_id] = p["property"]
             self.update_from_telemetry(p, save_cache=False)
+        self._hydrate_last_connected_nvr_bulk()
         logger.info(f"DVRService: Hydrated {len(self._live_gateways)} gateway(s)")
+
+    def _hydrate_last_connected_nvr_bulk(self):
+        """
+        For any device whose DVR is currently disconnected (or has no in-memory last-known DVR snapshot),
+        fetch its latest historical connected NVR snapshot from PostgreSQL in ONE fast DISTINCT ON query
+        so the Table immediately displays real last-known Cameras, Recording, and HDD Storage.
+        """
+        target_names = [
+            dev_id for dev_id, g in self._live_gateways.items()
+            if g.get("table_item", {}).get("has_dvr") is not False
+            and (not g.get("is_connected") or g.get("last_kamera_online") is None)
+        ]
+        if not target_names:
+            return
+        try:
+            from sqlalchemy import text as _sa_text
+            from app.core.database import SessionLocal
+            from datetime import timezone, timedelta
+            WIB = timezone(timedelta(hours=7))
+            db = SessionLocal()
+            try:
+                rows = db.execute(
+                    _sa_text("""
+                        SELECT DISTINCT ON (d.name)
+                            d.name,
+                            h.recorded_at,
+                            h.nvr_recording,
+                            h.raw_payload->'nvr_surveillance' AS nvr_json
+                        FROM gateway_telemetry_history h
+                        JOIN devices d ON d.id = h.device_id
+                        WHERE h.deleted_at IS NULL
+                          AND d.name = ANY(:names)
+                          AND UPPER(COALESCE(h.nvr_status, '')) IN ('HEALTHY', 'WARNING', 'OK')
+                        ORDER BY d.name, h.recorded_at DESC
+                    """),
+                    {"names": target_names},
+                ).fetchall()
+                for d_name, rec_at, nvr_rec_flag, nvr_json in rows:
+                    g = self._live_gateways.get(d_name)
+                    if not g or not isinstance(nvr_json, dict):
+                        continue
+                    ti = g.get("table_item", {})
+                    dev_prop = self._device_properties.get(d_name) or g.get("raw_payload", {}).get("property") or {}
+                    cams_info = nvr_json.get("cameras") or {}
+                    cam_list = list(cams_info.get("camera_list") or []) if isinstance(cams_info, dict) else []
+                    sel_cams = dev_prop.get("selected_cameras")
+                    sel_set = None
+                    if sel_cams and isinstance(sel_cams, list) and len(sel_cams) > 0:
+                        sel_set = {str(x) for x in sel_cams}
+                    elif dev_prop.get("total_cameras") and isinstance(dev_prop.get("total_cameras"), (int, float)) and int(dev_prop.get("total_cameras")) < len(cam_list):
+                        sel_set = {str(i + 1) for i in range(int(dev_prop.get("total_cameras")))}
+                    elif cam_list:
+                        real_cams = [c for c in cam_list if not (c.get("enabled") is False and (c.get("resolution") == "NO VIDEO" or c.get("resolution_raw") == "NO VIDEO"))]
+                        if real_cams and len(real_cams) < len(cam_list):
+                            sel_set = {str(c.get("id")) for c in real_cams if c.get("id") is not None}
+                    if sel_set and cam_list:
+                        cam_list = [c for c in cam_list if str(c.get("id")) in sel_set or str(c.get("channel")) in sel_set]
+                    tot_c = len(sel_set) if sel_set else (int(ti.get("total_kamera") or 0) or len(cam_list) or int(cams_info.get("total_cameras") or 0))
+                    if cam_list:
+                        on_c = sum(1 for c in cam_list if c.get("is_online"))
+                    else:
+                        on_c = min(tot_c, int(cams_info.get("online_count") or 0)) if isinstance(cams_info, dict) else 0
+
+                    rec_info = nvr_json.get("recording") or {}
+                    rec_c = rec_info.get("cameras_recording_count")
+                    if rec_c is None:
+                        rec_c = on_c if (rec_info.get("is_recording") or nvr_rec_flag) else 0
+                    rec_c = min(tot_c, int(rec_c or 0)) if tot_c > 0 else int(rec_c or 0)
+                    last_rec_str = f"{rec_c}/{tot_c} Recording" if tot_c > 0 else None
+
+                    cap_gb = float(nvr_json.get("total_capacity_gb") or 0.0)
+                    used_gb = float(nvr_json.get("total_used_gb") or 0.0)
+                    last_hdd_pct = int(round((used_gb / cap_gb) * 100)) if cap_gb > 0 else None
+
+                    last_conn_str = None
+                    if rec_at:
+                        t_wib = rec_at.replace(tzinfo=timezone.utc).astimezone(WIB) if rec_at.tzinfo is None else rec_at.astimezone(WIB)
+                        last_conn_str = t_wib.strftime("%Y-%m-%d %H:%M:%S WIB")
+
+                    if g.get("is_connected"):
+                        g["last_cpu_dvr"] = "Connected"
+                        ti["last_cpu_dvr"] = "Connected"
+                    elif not g.get("last_cpu_dvr"):
+                        g["last_cpu_dvr"] = "Not Connected"
+                        ti["last_cpu_dvr"] = "Not Connected"
+                    g["last_kamera_online"] = on_c
+                    g["last_recording_status"] = last_rec_str
+                    g["last_storage_pct"] = last_hdd_pct
+                    g["last_connected_at"] = last_conn_str
+                    ti["last_kamera_online"] = on_c
+                    ti["last_recording_status"] = last_rec_str
+                    ti["last_storage_usage_percent"] = last_hdd_pct
+                    if last_conn_str:
+                        ti["last_connected_at"] = last_conn_str
+            finally:
+                db.close()
+        except Exception as e:
+            logger.debug(f"Could not bulk-hydrate last connected NVR snapshots: {e}")
 
     def reload_telemetry_cache(self):
         """Flushes in-memory gateway states and reloads fresh telemetry from PostgreSQL (ignoring soft-deleted records)."""
@@ -341,6 +440,16 @@ class DVRService:
                         storage_pct = prev_dvr_item["storage_usage_percent"]
 
             raw_not_rec = is_connected and (kamera_rec_count == 0)
+            if raw_not_rec:
+                try:
+                    from app.services.sla_calculator_service import SLACalculatorService
+                    if SLACalculatorService._is_midnight_rollover_fp(nms_payload):
+                        raw_not_rec = False
+                        if kamera_online > 0:
+                            kamera_rec_count = kamera_online
+                            is_rec = True
+                except Exception:
+                    pass
             if not self._check_debounced(device_id, "not_recording", raw_not_rec, save_cache, 5):
                 if raw_not_rec and prev_dvr_item.get("dvr_health") == "Good":
                     prev_rec_str = str(prev_dvr_item.get("recording_status") or "")
@@ -387,6 +496,18 @@ class DVRService:
         customer_val = (raw_cust if (raw_cust and raw_cust != "-") else None) or sla_cust or existing_cust or "-"
         device_uuid = nms_payload.get("device_uuid") or str(device_id)
 
+        prev_entry = self._live_gateways.get(device_id, {})
+        if has_dvr and is_connected:
+            saved_last_cpu_dvr = "Connected"
+            saved_last_cam_on = kamera_online
+            saved_last_storage_pct = storage_pct
+            saved_last_rec_status = rec_status
+        else:
+            saved_last_cpu_dvr = "Not Connected" if has_dvr else None
+            saved_last_cam_on = prev_entry.get("last_kamera_online")
+            saved_last_storage_pct = prev_entry.get("last_storage_pct")
+            saved_last_rec_status = prev_entry.get("last_recording_status")
+
         gw_item = {
             "no": len(self._live_gateways) + 1,
             "id": device_id,
@@ -408,6 +529,10 @@ class DVRService:
             "kamera_offline": 0 if (not has_dvr or is_connected) else total_kamera,
             "recording_status": rec_status if has_dvr else "N/A",
             "storage_usage_percent": storage_pct if has_dvr else None,
+            "last_cpu_dvr": saved_last_cpu_dvr if has_dvr else None,
+            "last_kamera_online": saved_last_cam_on if has_dvr else None,
+            "last_recording_status": saved_last_rec_status if has_dvr else None,
+            "last_storage_usage_percent": saved_last_storage_pct if has_dvr else None,
             "dvr_health": health if has_dvr else "N/A",
             "last_update": clean_update,
         }
@@ -446,7 +571,7 @@ class DVRService:
                     "name": cam_name,
                     "status": "Online" if is_cam_online else ("No Video" if is_connected else "Offline"),
                     "is_recording": is_connected and is_cam_rec,
-                    "fps": 25 if is_cam_online else 0,
+                    "fps": (int(matched_raw["fps"]) if (matched_raw and isinstance(matched_raw.get("fps"), (int, float))) else 25) if is_cam_online else 0,
                     "resolution": res_val,
                     "bitrate": "2048 Kbps" if (is_cam_online and is_cam_rec) else ("1024 Kbps" if is_cam_online else "0 Kbps"),
                     "timestamp": clean_update,
@@ -462,7 +587,7 @@ class DVRService:
                     "name": c.get("name", f"CAM {idx + 1:02d}"),
                     "status": "Online" if c_online else "No Video",
                     "is_recording": c_online and is_rec,
-                    "fps": 25 if c_online else 0,
+                    "fps": (int(c["fps"]) if isinstance(c.get("fps"), (int, float)) else 25) if c_online else 0,
                     "resolution": c.get("resolution", "1080P") if c_online else "-",
                     "bitrate": "2048 Kbps" if c_online else "0 Kbps",
                     "timestamp": clean_update,
@@ -484,7 +609,8 @@ class DVRService:
         primary_disk = disks[0] if disks else {}
         disk_health_info = primary_disk.get("health_info", {})
         disk_smart_status = primary_disk.get("status_raw", "ok").upper() if is_connected else "NO DISK"
-        disk_temp = disk_health_info.get("temperature_c", 36)
+        raw_disk_temp = disk_health_info.get("temperature_c") if disks else None
+        disk_temp_str = f"{raw_disk_temp}°C" if raw_disk_temp is not None else "-"
 
         total_tb = round(cap_gb / 1024.0, 2)
         used_tb = round(used_gb / 1024.0, 2)
@@ -589,7 +715,7 @@ class DVRService:
                 "dvr_health": {
                     "status": health,
                     "hdd_status": f"HDD {primary_disk.get('name', 'hdd1')} ({disk_smart_status})" if disks else "No Disk Detected",
-                    "temperature": f"{disk_temp}°C",
+                    "temperature": disk_temp_str,
                     "fan_status": "Normal" if is_connected else "N/A",
                     "bad_sector": disk_health_info.get("bad_sectors", 0),
                     "power_on_hours": disk_health_info.get("power_on_hours"),
@@ -619,9 +745,10 @@ class DVRService:
             "health": health,
             "raw_payload": nms_payload,
             "last_seen_epoch": last_seen_epoch,
-            "last_kamera_online": kamera_online,
-            "last_storage_pct": storage_pct,
-            "last_recording_status": rec_status,
+            "last_cpu_dvr": saved_last_cpu_dvr,
+            "last_kamera_online": saved_last_cam_on,
+            "last_storage_pct": saved_last_storage_pct,
+            "last_recording_status": saved_last_rec_status,
         }
 
     ONLINE_TIMEOUT_SECONDS = 900  # 15 Menit (900 detik), sinkron dengan Layer-2 HostProbe (MQTT_SILENT_MINUTES = 15)
@@ -1468,7 +1595,7 @@ class DVRService:
                 "status": "N/A",
                 "used_tb": 0,
                 "total_tb": 0,
-                "percent": 0,
+                "percent": None,
                 "retention_days": 0,
                 "sparkline": [0, 0],
             }
@@ -1485,9 +1612,11 @@ class DVRService:
             detail["cameras"] = []
             detail["events"] = []
             detail["condition_label"] = "Not Installed"
-            detail["condition_desc"] = "No DVR / NVR unit installed at this site"
+            detail["condition_desc"] = "No DVR unit installed at this site"
             detail["condition_severity"] = "neutral"
             detail["evidence_badges"] = []
+            from app.services.event_evidence_helper import fetch_recent_system_logs
+            detail["recent_logs"] = fetch_recent_system_logs(target_uuid, None, max_lines=50)
             return detail
 
         if is_cpu_not_connected or float(detail.get("recording_storage", {}).get("total_tb", 0) or 0) == 0:
@@ -1496,28 +1625,54 @@ class DVRService:
             if target_uuid:
                 db_nvr = SessionLocal()
                 try:
-                    # Fetch only recent nvr_surveillance sub-objects (uses DESC index, avoids loading all history)
-                    recent_nvr_rows = (
+                    from sqlalchemy import func as _sa_func
+                    # Fetch latest historical connected NVR snapshot (works even if disconnected days ago)
+                    hist_row = (
                         db_nvr.query(
                             GatewayTelemetryHistory.recorded_at,
+                            GatewayTelemetryHistory.nvr_recording,
                             GatewayTelemetryHistory.raw_payload["nvr_surveillance"],
                         )
                         .filter(
                             GatewayTelemetryHistory.device_id == target_uuid,
+                            GatewayTelemetryHistory.deleted_at.is_(None),
                             GatewayTelemetryHistory.raw_payload.isnot(None),
+                            _sa_func.upper(_sa_func.coalesce(GatewayTelemetryHistory.nvr_status, "")).in_(["HEALTHY", "WARNING", "OK"]),
                         )
                         .order_by(GatewayTelemetryHistory.recorded_at.desc())
-                        .limit(50)
-                        .all()
+                        .limit(1)
+                        .first()
                     )
-                    for rec_at, p_nvr in recent_nvr_rows:
-                        if isinstance(p_nvr, dict) and (
-                            p_nvr.get("connected") or float(p_nvr.get("total_capacity_gb", 0) or 0) > 0
-                        ):
-                            last_nvr_row = rec_at
-                            last_p_nvr = p_nvr
-                            break
+                    if hist_row and isinstance(hist_row[2], dict):
+                        last_nvr_row = hist_row[0]
+                        last_nvr_rec_flag = hist_row[1]
+                        last_p_nvr = hist_row[2]
+                    else:
+                        last_nvr_rec_flag = None
+                        recent_nvr_rows = (
+                            db_nvr.query(
+                                GatewayTelemetryHistory.recorded_at,
+                                GatewayTelemetryHistory.nvr_recording,
+                                GatewayTelemetryHistory.raw_payload["nvr_surveillance"],
+                            )
+                            .filter(
+                                GatewayTelemetryHistory.device_id == target_uuid,
+                                GatewayTelemetryHistory.raw_payload.isnot(None),
+                            )
+                            .order_by(GatewayTelemetryHistory.recorded_at.desc())
+                            .limit(50)
+                            .all()
+                        )
+                        for rec_at, rec_fl, p_nvr in recent_nvr_rows:
+                            if isinstance(p_nvr, dict) and (
+                                p_nvr.get("connected") or float(p_nvr.get("total_capacity_gb", 0) or 0) > 0
+                            ):
+                                last_nvr_row = rec_at
+                                last_nvr_rec_flag = rec_fl
+                                last_p_nvr = p_nvr
+                                break
                 except Exception as e:
+                    last_nvr_rec_flag = None
                     logger.debug(f"Could not fetch last known NVR snapshot for {dev_id}: {e}")
                 finally:
                     db_nvr.close()
@@ -1540,6 +1695,10 @@ class DVRService:
 
                 if last_dev_info.get("model") and detail.get("dvr_model") in ["-", "Hikvision/HiLook NVR"]:
                     detail["dvr_model"] = last_dev_info.get("model")
+                if last_dev_info.get("firmware") and str(detail.get("firmware") or "").upper() in ("", "-", "N/A"):
+                    detail["firmware"] = last_dev_info.get("firmware")
+                if last_dev_info.get("serial") and str(detail.get("serial_number") or "").upper() in ("", "-", "N/A"):
+                    detail["serial_number"] = last_dev_info.get("serial")
 
                 if last_cap_gb > 0 and (is_cpu_not_connected or float(detail.get("recording_storage", {}).get("total_tb", 0) or 0) == 0):
                     last_tot_tb = round(last_cap_gb / 1024.0, 2)
@@ -1566,7 +1725,7 @@ class DVRService:
                     if is_cpu_not_connected:
                         detail["dvr_health"]["is_last_known"] = True
 
-                # ONLY when CPU-to-DVR is actually NOT connected or gateway is offline, replace cameras with last known offline snapshot!
+                # ONLY when CPU-to-DVR is actually NOT connected or gateway is offline, replace cameras & recording with last known snapshot!
                 if is_cpu_not_connected:
                     sel_cam_set = set(str(x) for x in dev_prop.get("selected_cameras", [])) if dev_prop.get("selected_cameras") else None
                     last_cam_list = last_cams.get("camera_list") or []
@@ -1576,29 +1735,38 @@ class DVRService:
                         tot_cam_cfg = int(dev_prop.get("total_cameras"))
                         last_cam_list = [c for c in last_cam_list if int(c.get("id", 0)) <= tot_cam_cfg]
 
+                    last_rec_info = last_p_nvr.get("recording") or {}
+                    last_is_rec_overall = bool(last_rec_info.get("is_recording") or last_nvr_rec_flag)
+
                     if last_cam_list:
                         enriched_cams = []
                         for idx, c in enumerate(last_cam_list):
                             cid = int(c.get("id", idx + 1))
+                            c_was_up = bool(c.get("is_online"))
                             enriched_cams.append({
                                 "channel": cid,
                                 "name": c.get("name") or f"CAM {cid:02d} - Channel {cid}",
-                                "status": "Offline",
-                                "is_recording": False,
-                                "fps": 0,
-                                "resolution": c.get("resolution", "1080P"),
-                                "bitrate": "0 Kbps",
-                                "timestamp": detail.get("last_update", "-"),
+                                "status": "Online" if c_was_up else "No Video",
+                                "is_recording": c_was_up and last_is_rec_overall,
+                                "fps": (int(c["fps"]) if isinstance(c.get("fps"), (int, float)) else 25) if c_was_up else 0,
+                                "resolution": c.get("resolution", "1080P") if c_was_up else "-",
+                                "bitrate": "2048 Kbps" if c_was_up else "0 Kbps",
+                                "timestamp": last_conn_str,
                                 "is_last_known": True,
-                                "last_status": "Online (1080P)" if c.get("is_online") else "No Video",
+                                "last_status": "Online (1080P)" if c_was_up else "No Video",
                             })
+                        last_on_cnt = sum(1 for c in enriched_cams if c["status"] == "Online")
+                        last_tot_cnt = len(enriched_cams)
+                        last_rec_cnt = sum(1 for c in enriched_cams if c["is_recording"])
                         detail["cameras"] = enriched_cams
-                        detail["camera_status"]["total"] = len(enriched_cams)
-                        detail["camera_status"]["offline"] = len(enriched_cams)
-                        detail["camera_status"]["online"] = 0
-                        detail["camera_status"]["no_video"] = 0
-                        detail["camera_status"]["percent"] = 0
+                        detail["camera_status"]["total"] = last_tot_cnt
+                        detail["camera_status"]["online"] = last_on_cnt
+                        detail["camera_status"]["offline"] = max(0, last_tot_cnt - last_on_cnt)
+                        detail["camera_status"]["no_video"] = max(0, last_tot_cnt - last_on_cnt)
+                        detail["camera_status"]["percent"] = int(round((last_on_cnt / last_tot_cnt) * 100)) if last_tot_cnt > 0 else 0
                         detail["camera_status"]["is_last_known"] = True
+                        detail["recording_storage"]["status"] = f"{last_rec_cnt}/{last_tot_cnt} Recording"
+                        detail["recording_storage"]["is_last_known"] = True
 
         # Ensure cameras preview list strictly matches selected_cameras configuration
         sel_set_cfg = set(str(x) for x in dev_prop.get("selected_cameras", [])) if dev_prop.get("selected_cameras") else None
@@ -1669,6 +1837,9 @@ class DVRService:
                     ev_title = self._translate_log_to_en(raw_title)
                     ev_title = re.sub(r"\bGateway\b", "Device", ev_title)
                     ev_title = re.sub(r"\bgateway\b", "device", ev_title)
+                    ev_title = re.sub(r"\bNVR\b", "DVR", ev_title)
+                    # Strip redundant trailing "for Xm / Xh Ym" since duration is already displayed separately
+                    ev_title = re.sub(r"\s+for\s+\d+[dhm](?:\s+\d+[hm])?\s*$", "", ev_title, flags=re.IGNORECASE).strip()
                     ev_epoch = ev.get("epoch")
                     if not ev_epoch:
                         raw_dt = ev.get("_raw_dt")
@@ -1685,6 +1856,7 @@ class DVRService:
                         "id": f"trouble-{idx}",
                         "title": ev_title,
                         "time": ev_time,
+                        "end_time": ev.get("end_time") or ("Present" if ev.get("status") == "Active" else None),
                         "status": "error" if ev.get("status") == "Active" else "warning",
                         "is_active": ev.get("status") == "Active",
                         "duration": ev.get("duration", "-"),
@@ -1790,13 +1962,33 @@ class DVRService:
             detail["vpn_ip"] = None
 
         # Filter DVR Events to Today (WIB) + Active incidents, then attach factual & DB snapshot evidence
-        from app.services.event_evidence_helper import filter_today_and_active_events, attach_db_snapshot_evidence
+        from app.services.event_evidence_helper import (
+            filter_today_and_active_events,
+            attach_db_snapshot_evidence,
+            fetch_recent_system_logs,
+        )
+        detail["recent_logs"] = fetch_recent_system_logs(target_uuid, detail.get("recent_logs"), max_lines=50)
         detail["events"] = filter_today_and_active_events(
             detail.get("events") or [],
             today_iso,
             has_active_issue=(detail.get("condition_severity") in ("critical", "warning")),
         )
         ev_list = detail["events"]
+        # When DVR is currently disconnected (Online + Not Connected), suppress redundant generic "Recording Stopped"
+        # and mark the latest Communication Lost event as Active (error)
+        if is_online_now and is_cpu_not_connected and ev_list:
+            ev_list = [
+                ev for ev in ev_list
+                if "recording stopped" not in str(ev.get("title") or "").lower()
+            ]
+            for ev in ev_list:
+                t_l = str(ev.get("title") or "").lower()
+                if "communication lost" in t_l or "disconnected" in t_l or "nvr: offline" in t_l:
+                    ev["is_active"] = True
+                    ev["status"] = "error"
+                    ev["end_time"] = "Present"
+                    break
+            detail["events"] = ev_list
         logs_list = detail.get("recent_logs") or []
         cams_d = detail.get("cameras") or []
         hdd_d = detail.get("dvr_health") or {}
@@ -1808,7 +2000,7 @@ class DVRService:
             ev_min = str(ev.get("time") or "")[:16]
             if idx_ev == 0 or ev.get("is_active"):
                 if "communication lost" in t_low or "disconnected" in t_low:
-                    ev["evidence"] = f"NVR IP: {detail.get('ip_address') or '-'} • Model: {detail.get('dvr_model') or 'NVR'} • LAN/ISAPI unreachable (0/{len(cams_d)} cameras reachable)"
+                    ev["evidence"] = f"DVR IP: {detail.get('ip_address') or '-'} • Model: {detail.get('dvr_model') or 'DVR'} • LAN/ISAPI unreachable (0/{len(cams_d)} cameras reachable)"
                 elif "recording" in t_low:
                     cam_id_m = re.search(r"camera\s*#?\s*0*(\d+)", t_low)
                     if cam_id_m:
@@ -1817,11 +2009,19 @@ class DVRService:
                         c_name = (matched_cam.get("name") if matched_cam else None) or f"Camera #{cid_s}"
                         ev["evidence"] = f"DVR Connected ({detail.get('ip_address') or '-'}) • CH {cid_s} ({c_name}) not writing to HDD since {ev.get('time') or '-'} WIB • HDD: {hdd_d.get('hdd_status') or 'N/A'} ({stor_d.get('percent', '-')}%)"
                     else:
-                        rec_cams = [c.get("name") or f"CAM {c.get('id')}" for c in cams_d if not c.get("is_recording")]
+                        rec_cams = [
+                            f"CH {c.get('channel') or c.get('id')} ({c.get('name') or 'Camera'})"
+                            for c in cams_d
+                            if not c.get("is_recording")
+                        ]
                         cam_txt = ", ".join(rec_cams[:4]) if rec_cams else "all channels"
                         ev["evidence"] = f"DVR Connected ({detail.get('ip_address') or '-'}) • Not recording: {cam_txt} • HDD: {hdd_d.get('hdd_status') or 'N/A'} ({stor_d.get('percent', '-')}%)"
                 elif "camera" in t_low or "no video" in t_low:
-                    off_cams = [c.get("name") or f"CAM {c.get('id')}" for c in cams_d if not c.get("is_online")]
+                    off_cams = [
+                        f"CH {c.get('channel') or c.get('id')} ({c.get('name') or 'Camera'})"
+                        for c in cams_d
+                        if not c.get("is_online")
+                    ]
                     cam_txt = ", ".join(off_cams[:4]) if off_cams else "channel offline"
                     ev["evidence"] = f"Offline cameras: {cam_txt} • Recording: {stor_d.get('status') or '-'}"
                 elif "hdd" in t_low or "harddisk" in t_low or "storage" in t_low:
@@ -1833,7 +2033,13 @@ class DVRService:
                         ev["evidence"] = msg_l[:180]
                         break
 
-        attach_db_snapshot_evidence(ev_list, target_uuid, "dvr", now_wib)
+        attach_db_snapshot_evidence(
+            ev_list,
+            target_uuid,
+            "dvr",
+            now_wib,
+            configured_cam_total=len(cams_d) if cams_d else None,
+        )
         return detail
 
     def get_gateway_detail(self, gateway_id: str) -> Dict[str, Any]:

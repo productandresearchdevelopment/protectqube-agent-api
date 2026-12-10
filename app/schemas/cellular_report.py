@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
 
 
@@ -111,6 +111,7 @@ class DailySlaRecord(BaseModel):
     rec_status_sla: Optional[str] = None
     rec_channels: Optional[str] = None
     rec_condition: Optional[str] = None
+    per_camera_recording: Optional[Dict[str, Any]] = None
 
 
 class DailySlaSummary(BaseModel):

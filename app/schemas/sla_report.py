@@ -18,7 +18,7 @@ class SLAReportItem(BaseModel):
 
     # DVR column
     dvr_status: str = "Online"
-    dvr_uptime_pct: float = 100.0
+    dvr_uptime_pct: Optional[float] = None
     dvr_uptime_duration: Optional[str] = "0m"
 
     # Network column
@@ -34,7 +34,7 @@ class SLAReportItem(BaseModel):
     overall_sla_pct: float = 100.0
     gateway_sla_pct: float = 100.0
     cellular_sla_pct: float = 100.0
-    dvr_sla_pct: float = 100.0
+    dvr_sla_pct: Optional[float] = None
     gateway_uptime_str: Optional[str] = "0m"
     gateway_offline_str: Optional[str] = "0m"
     cellular_uptime_str: Optional[str] = "0m"
@@ -103,7 +103,7 @@ class SLAReportGatewayDetail(BaseModel):
     smartbox_uptime_duration: str
     smartbox_offline_duration: str
     dvr_status: str
-    dvr_uptime_pct: float
+    dvr_uptime_pct: Optional[float] = None
     dvr_uptime_duration: str
     dvr_offline_duration: str
     network_status: str

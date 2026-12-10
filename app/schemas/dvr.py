@@ -133,7 +133,7 @@ class RecordingStorageDetail(BaseModel):
     status: str
     used_tb: float
     total_tb: float
-    percent: int
+    percent: Optional[int] = None
     retention_days: int
     sparkline: List[float]
 
@@ -164,6 +164,7 @@ class DVREventItem(BaseModel):
     id: Optional[str] = None
     title: str
     time: str
+    end_time: Optional[str] = None
     status: str = "success"
     duration: Optional[str] = None
     epoch: Optional[float] = None

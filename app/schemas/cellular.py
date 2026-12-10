@@ -182,6 +182,7 @@ class CellularEventItem(BaseModel):
     id: Optional[str] = None
     title: str
     time: str
+    end_time: Optional[str] = None
     status: str = "success"
     duration: Optional[str] = None
     category: Optional[str] = None
