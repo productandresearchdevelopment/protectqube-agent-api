@@ -42,7 +42,26 @@ class ReportCacheWarmer:
             if self._stop_event.is_set():
                 return
             dvr_report_service.get_report(page=1, page_size=10, sort_by="location", sort_dir="asc")
-            logger.info(f"[ReportWarmer] Pre-warmed all 4 report caches in {time.perf_counter() - t0:.2f}s")
+            if self._stop_event.is_set():
+                return
+
+            # 3. Warm Analytics page (AIOps Observatory + SLA & Uptime default MTD tab)
+            from datetime import datetime, timezone, timedelta
+            from app.services.fleet_analytics_service import fleet_analytics_service
+
+            now_utc = datetime.now(timezone.utc)
+            now_wib = now_utc.astimezone(timezone(timedelta(hours=7)))
+            mtd_start = now_wib.replace(day=1).strftime("%Y-%m-%d")
+            mtd_end = now_wib.strftime("%Y-%m-%d")
+            cur_bucket_utc = now_utc.strftime("%Y-%m-%d %H:00:00")
+
+            fleet_analytics_service.get_overview(client="all")
+            fleet_analytics_service.get_trend(granularity="hour", days=7, client="all")
+            fleet_analytics_service.get_incident_trend(granularity="hour", days=7, client="all")
+            fleet_analytics_service.get_point_detail(bucket_utc=cur_bucket_utc, granularity="hour", client="all")
+            fleet_analytics_service.get_sla_analytics(start_date=mtd_start, end_date=mtd_end, client="all")
+
+            logger.info(f"[ReportWarmer] Pre-warmed all 4 reports + Analytics caches in {time.perf_counter() - t0:.2f}s")
         except Exception as e:
             logger.warning(f"[ReportWarmer] Warm cycle error: {e}")
 

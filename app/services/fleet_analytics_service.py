@@ -322,7 +322,7 @@ class FleetAnalyticsService:
     with fast TTL caching.
     """
 
-    CACHE_TTL = 120.0
+    CACHE_TTL = 180.0
 
     def __init__(self):
         self._devices: Dict[str, Dict[str, Any]] = {}
@@ -1345,39 +1345,6 @@ class FleetAnalyticsService:
             devs_map = self._filtered_device_map(client)
             all_dev_ids = set(devs_map.keys())
 
-            # Observed server hours: only count hours where the monitoring backend actually ingested telemetry
-            # (prevents server/PC downtime from being miscounted as device downtime)
-            min_fleet_devs = max(1, min(10, len(all_dev_ids) // 10))
-            obs_rows = db.execute(
-                text(
-                    """
-                    SELECT date_trunc('hour', recorded_at) AS hr
-                    FROM gateway_telemetry_history
-                    WHERE recorded_at >= :start_utc AND recorded_at <= :end_utc
-                    GROUP BY 1
-                    HAVING COUNT(DISTINCT device_id) >= :min_devs
-                    """
-                ),
-                {"start_utc": start_utc, "end_utc": end_utc, "min_devs": min_fleet_devs},
-            ).fetchall()
-            observed_hours = max(1.0, float(len(obs_rows))) if obs_rows else period_hours
-
-            # Hourly presence per device in period (1 fast indexed GROUP BY query!)
-            presence_rows = db.execute(
-                text(
-                    """
-                    SELECT device_id,
-                           COUNT(DISTINCT date_trunc('hour', recorded_at)) AS active_hours,
-                           MAX(recorded_at) AS last_seen
-                    FROM gateway_telemetry_history
-                    WHERE recorded_at >= :start_utc AND recorded_at <= :end_utc
-                    GROUP BY device_id
-                    """
-                ),
-                {"start_utc": start_utc, "end_utc": end_utc},
-            ).fetchall()
-            presence_map = {str(r[0]): (int(r[1] or 0), r[2]) for r in presence_rows}
-
             # Incidents in period per device — deduplicated identically to Report SLA (1 Device Offline = 1 incident)
             inc_rows = db.execute(
                 text(
@@ -1452,6 +1419,26 @@ class FleetAnalyticsService:
             sla_rows_by_name = {
                 str(r.get("id")): r for r in (sla_report.get("gateways") or []) if r.get("id")
             }
+
+            # Only query telemetry presence fallback for devices missing from sla_report (normally 0 -> skips full-table scan)
+            missing_dev_ids = [did for did, d in devs_map.items() if d["name"] not in sla_rows_by_name]
+            presence_map: Dict[str, tuple] = {}
+            if missing_dev_ids:
+                presence_rows = db.execute(
+                    text(
+                        """
+                        SELECT device_id,
+                               COUNT(DISTINCT date_trunc('hour', recorded_at)) AS active_hours,
+                               MAX(recorded_at) AS last_seen
+                        FROM gateway_telemetry_history
+                        WHERE recorded_at >= :start_utc AND recorded_at <= :end_utc
+                          AND device_id = ANY(:dev_ids)
+                        GROUP BY device_id
+                        """
+                    ),
+                    {"start_utc": start_utc, "end_utc": end_utc, "dev_ids": missing_dev_ids},
+                ).fetchall()
+                presence_map = {str(r[0]): (int(r[1] or 0), r[2]) for r in presence_rows}
 
             observed_hours = max(1.0, float(period_hours))
             total_possible_hours = observed_hours * len(devs_map)
