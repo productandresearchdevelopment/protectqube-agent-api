@@ -433,7 +433,7 @@ class CellularReportService:
             self._fleet_cache: Dict[Any, Any] = {}
         now_c_ts = time.time()
         cached_fleet = self._fleet_cache.get(fleet_cache_key)
-        if is_full_fleet and cached_fleet and (now_c_ts - cached_fleet["ts"]) < 60.0:
+        if is_full_fleet and cached_fleet and (now_c_ts - cached_fleet["ts"]) < 180.0:
             items_computed = [dict(x) for x in cached_fleet["items"]]
         else:
             target_gateways = filtered if is_full_fleet else filtered[start_idx:end_idx]

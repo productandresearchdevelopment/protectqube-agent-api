@@ -531,7 +531,7 @@ class DVRReportService:
             self._fleet_cache: Dict[Any, Any] = {}
         now_c_ts = time.time()
         cached_fleet = self._fleet_cache.get(fleet_cache_key)
-        if is_full_fleet and cached_fleet and (now_c_ts - cached_fleet["ts"]) < 60.0:
+        if is_full_fleet and cached_fleet and (now_c_ts - cached_fleet["ts"]) < 180.0:
             computed_items = [dict(x) for x in cached_fleet["items"]]
         else:
             target_slice = filtered if is_full_fleet else filtered[start_idx:end_idx]
@@ -803,27 +803,34 @@ class DVRReportService:
 
         db = SessionLocal()
         try:
+            import json as _json
+            from sqlalchemy import text as _sa_text
             dev_row = db.query(Device.id).filter(Device.name == device_id).first()
             if not dev_row:
                 return []
-            rows = (
-                db.query(
-                    GatewayTelemetryHistory.recorded_at,
-                    GatewayTelemetryHistory.nvr_status,
-                    GatewayTelemetryHistory.nvr_recording,
-                    GatewayTelemetryHistory.raw_payload,
-                )
-                .filter(
-                    GatewayTelemetryHistory.device_id == dev_row[0],
-                    GatewayTelemetryHistory.deleted_at.is_(None),
-                    GatewayTelemetryHistory.recorded_at >= s_utc,
-                    GatewayTelemetryHistory.recorded_at <= e_utc,
-                )
-                .order_by(GatewayTelemetryHistory.recorded_at.asc())
-                .all()
-            )
+            raw_rows = db.execute(
+                _sa_text("""
+                    SELECT recorded_at, nvr_status, nvr_recording, CAST(raw_payload AS TEXT) AS raw_txt
+                    FROM gateway_telemetry_history
+                    WHERE device_id = :did
+                      AND deleted_at IS NULL
+                      AND recorded_at >= :s_utc
+                      AND recorded_at <= :e_utc
+                    ORDER BY recorded_at ASC
+                """),
+                {"did": dev_row[0], "s_utc": s_utc, "e_utc": e_utc},
+            ).fetchall()
+            rows = []
+            for rec_at, nvr_st, nvr_rec, raw_txt in raw_rows:
+                pl_obj = None
+                if raw_txt:
+                    try:
+                        pl_obj = _json.loads(raw_txt.replace("\x00", ""))
+                    except Exception:
+                        pl_obj = None
+                rows.append((rec_at, nvr_st, nvr_rec, pl_obj))
         except Exception as e:
-            logger.debug(f"Could not load per-camera daily recording for {device_id}: {e}")
+            logger.warning(f"Could not load per-camera daily recording for {device_id}: {e}")
             return []
         finally:
             db.close()
@@ -1041,7 +1048,7 @@ class DVRReportService:
             cname = cam_names.get(cid, f"Camera {cid}")
             for sp_s, sp_e, is_nv in sp_list:
                 dur_min = max(1, int(round((sp_e - sp_s).total_seconds() / 60.0)))
-                if dur_min < 2:
+                if dur_min < 1:
                     continue
                 if dur_min >= 60:
                     dur_str = f"{dur_min // 60}h {dur_min % 60}m" if (dur_min % 60) else f"{dur_min // 60}h"
@@ -1698,18 +1705,54 @@ class DVRReportService:
                     daily_breakdown=detail["daily_breakdown"],
                     configured_cam_ids=cfg_cam_ids or None,
                 )
+                # Always suppress duplicate generic DVR-level "CCTV Video Recording Stopped" events
+                # that overlap an existing cpu_dvr (DVR Disconnected) incident (avoid double-listing
+                # the same DVR outage without a camera name), and replace remaining generic resolved
+                # recording events with real per-camera incidents when available.
+                def _ev_start_epoch(ev_obj: Dict[str, Any]) -> float:
+                    ep = float(ev_obj.get("epoch") or 0.0)
+                    if ep > 0:
+                        return ep
+                    st_str = str(ev_obj.get("start_time") or "").strip()
+                    if st_str:
+                        try:
+                            return datetime.strptime(st_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB).timestamp()
+                        except Exception:
+                            pass
+                    return 0.0
+
+                cpu_dvr_spans: List[tuple] = []
+                for ev in dvr_events_d:
+                    if str(ev.get("metric") or "").lower() == "cpu_dvr":
+                        s_ep = _ev_start_epoch(ev)
+                        d_m = float(ev.get("duration_minutes") or self._parse_duration_mins(ev.get("duration")) or 1.0)
+                        if s_ep > 0:
+                            cpu_dvr_spans.append((s_ep - 300.0, s_ep + max(60.0, d_m * 60.0) + 300.0))
+
+                def _overlaps_cpu_dvr(ev_obj: Dict[str, Any]) -> bool:
+                    s_ep = _ev_start_epoch(ev_obj)
+                    if s_ep <= 0 or not cpu_dvr_spans:
+                        return False
+                    d_m = float(ev_obj.get("duration_minutes") or self._parse_duration_mins(ev.get("duration")) or 1.0)
+                    e_ep = s_ep + max(60.0, d_m * 60.0)
+                    return any(s_ep <= ce and e_ep >= cs for cs, ce in cpu_dvr_spans)
+
+                kept_events = []
+                for ev in dvr_events_d:
+                    ev_m = str(ev.get("metric") or "").lower()
+                    ev_st = str(ev.get("status") or "").lower()
+                    ev_t = str(ev.get("title") or "").lower()
+                    is_generic_rec = (
+                        ev_m == "recording"
+                        and ev_st != "active"
+                        and "ch " not in ev_t
+                        and "camera #" not in ev_t
+                    )
+                    if is_generic_rec and (per_cam_events or _overlaps_cpu_dvr(ev)):
+                        continue
+                    kept_events.append(ev)
+
                 if per_cam_events:
-                    # Replace generic DVR-level resolved "CCTV Video Recording Stopped" with real per-camera incidents,
-                    # keeping all cpu_dvr incidents and active live camera stalls (deduplicated).
-                    kept_events = [
-                        ev for ev in dvr_events_d
-                        if not (
-                            str(ev.get("metric") or "").lower() == "recording"
-                            and str(ev.get("status") or "").lower() != "active"
-                            and "ch " not in str(ev.get("title") or "").lower()
-                            and "camera #" not in str(ev.get("title") or "").lower()
-                        )
-                    ]
                     active_cam_keys = set()
                     for ev in kept_events:
                         if str(ev.get("status") or "").lower() == "active":
@@ -1720,16 +1763,17 @@ class DVRReportService:
                         if pce["status"] == "Active" and pce["channel"] in active_cam_keys:
                             continue
                         kept_events.append(pce)
-                    kept_events.sort(
-                        key=lambda x: (
-                            0 if str(x.get("status") or "").lower() == "active" else 1,
-                            -(float(x.get("epoch") or 0.0)),
-                            str(x.get("start_time") or ""),
-                        )
+
+                kept_events.sort(
+                    key=lambda x: (
+                        0 if str(x.get("status") or "").lower() == "active" else 1,
+                        -(float(x.get("epoch") or 0.0)),
+                        str(x.get("start_time") or ""),
                     )
-                    for idx_ev, ev in enumerate(kept_events, 1):
-                        ev["no"] = idx_ev
-                    dvr_events_d = kept_events
+                )
+                for idx_ev, ev in enumerate(kept_events, 1):
+                    ev["no"] = idx_ev
+                dvr_events_d = kept_events
 
                 detail["trouble_events"] = dvr_events_d
                 detail["jumlah_event"] = len(dvr_events_d)

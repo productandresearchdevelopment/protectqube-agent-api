@@ -2358,7 +2358,7 @@ class SLACalculatorService:
             self._rec_outage_spans_cache: Dict[str, Tuple[float, Dict[str, List[Tuple[datetime, datetime]]]]] = {}
 
         cached_entry = self._rec_outage_spans_cache.get(period_key)
-        if not cached_entry or (now_ts - cached_entry[0]) >= 60.0:
+        if not cached_entry or (now_ts - cached_entry[0]) >= 180.0:
             raw_by_dev: Dict[str, List[datetime]] = {}
             db = None
             try:
@@ -2493,7 +2493,7 @@ class SLACalculatorService:
             ] = {}
 
         cached_entry = self._telemetry_gaps_cache.get(period_key)
-        if not cached_entry or (now_ts - cached_entry[0]) >= 60.0:
+        if not cached_entry or (now_ts - cached_entry[0]) >= 180.0:
             gaps_map: Dict[str, List[Tuple[datetime, datetime]]] = {}
             bounds_map: Dict[str, Tuple[datetime, datetime]] = {}
             db = None

@@ -69,6 +69,11 @@ async def lifespan(app: FastAPI):
         host_probe_service.start_background_loop()
     except Exception as e:
         logger.error(f"Host lazy probe start error: {e}")
+    try:
+        from app.services.report_cache_warmer import report_cache_warmer
+        report_cache_warmer.start_background_loop()
+    except Exception as e:
+        logger.error(f"Report cache warmer start error: {e}")
     predictive_enabled = False
     try:
         import os
@@ -87,6 +92,11 @@ async def lifespan(app: FastAPI):
             predictive_service.stop_background_loop()
         except Exception as e:
             logger.error(f"Predictive ML sync stop error: {e}")
+    try:
+        from app.services.report_cache_warmer import report_cache_warmer
+        report_cache_warmer.stop_background_loop()
+    except Exception as e:
+        logger.error(f"Report cache warmer stop error: {e}")
     try:
         from app.services.host_probe_service import host_probe_service
         host_probe_service.stop_background_loop()

@@ -140,7 +140,7 @@ class SLAReportService:
         )
         now_cache_ts = time.time()
         cached_entry = getattr(self, "_report_cache", {}).get(cache_key)
-        if cached_entry and (now_cache_ts - cached_entry["ts"]) < 60.0:
+        if cached_entry and (now_cache_ts - cached_entry["ts"]) < 180.0:
             rows_work = [dict(r) for r in cached_entry["rows"]]
             if sort_by and sort_by.strip():
                 sb = sort_by.strip().lower()
@@ -162,7 +162,8 @@ class SLAReportService:
                         st = row.get("network_status")
                         return 2 if st in ("Connected", "Online") else (1 if st == "-" else 0)
                     if sb in ("smartbox_uptime_pct", "dvr_uptime_pct", "network_uptime_pct", "sla_uptime_pct", "sla_failure_rate_pct"):
-                        return float(row.get(sb) or 0.0)
+                        v = row.get(sb)
+                        return float(v) if v is not None else -1.0
                     return float(row.get("sla_uptime_pct") or 0.0)
 
                 rows_work.sort(key=_cached_sort_key, reverse=rev)
