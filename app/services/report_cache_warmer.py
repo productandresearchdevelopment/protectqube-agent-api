@@ -21,8 +21,38 @@ class ReportCacheWarmer:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._running = False
+        self._indexes_checked = False
+
+    def _ensure_performance_indexes(self) -> None:
+        if self._indexes_checked:
+            return
+        self._indexes_checked = True
+        try:
+            from sqlalchemy import text
+            from app.core.database import engine
+
+            ddls = [
+                (
+                    "ix_gth_device_recorded_desc",
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_gth_device_recorded_desc "
+                    "ON gateway_telemetry_history (device_id, recorded_at DESC)",
+                ),
+                (
+                    "ix_gia_device_start_desc",
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_gia_device_start_desc "
+                    "ON gateway_incident_alerts (device_id, start_time DESC)",
+                ),
+            ]
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                for idx_name, ddl in ddls:
+                    t0 = time.perf_counter()
+                    conn.execute(text(ddl))
+                    logger.info(f"[ReportWarmer] Ensured index {idx_name} in {time.perf_counter() - t0:.2f}s")
+        except Exception as e:
+            logger.warning(f"[ReportWarmer] Index ensure skipped/error: {e}")
 
     def warm_once(self) -> None:
+        self._ensure_performance_indexes()
         t0 = time.perf_counter()
         try:
             from app.services.health_report_service import health_report_service
